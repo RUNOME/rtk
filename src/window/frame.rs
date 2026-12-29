@@ -85,42 +85,81 @@ impl Frame {
         }
     }
 
+    /// Returns the width of the space around the content in real pixels.
+    pub fn margin_px(&self, scale: f32) -> usize {
+        (self.margin() as f32 * scale).round() as usize
+    }
+
     /// Writes the content with its shadow as blue, green, red and alpha bytes.
-    pub fn compose(&self, content: &Canvas, out: &mut [u8]) {
-        let margin_px = (self.margin() as f32 * content.scale()).round() as usize;
+    pub fn compose(&self, content: &Canvas, cache: &mut ShadowCache, out: &mut [u8]) {
+        let margin_px = self.margin_px(content.scale());
         let (width_px, height_px) = (content.width_px() as usize, content.height_px() as usize);
         let row_bytes = (width_px + margin_px * 2) * BYTES_PER_PIXEL;
-        let shadow = Shadow::new(self, content);
+        let (shadow, around) = cache.around(self, content);
         for (row, out_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+            let around_row = &around[row * row_bytes..][..row_bytes];
             let content_row = row.checked_sub(margin_px).filter(|row| *row < height_px);
             let Some(content_row) = content_row else {
-                shadow.fill(out_row, 0, row);
+                out_row.copy_from_slice(around_row);
                 continue;
             };
             let start = content_row * width_px * BYTES_PER_PIXEL;
             let pixels = &content.pixels()[start..start + width_px * BYTES_PER_PIXEL];
-            let (left, rest) = out_row.split_at_mut(margin_px * BYTES_PER_PIXEL);
-            let (middle, right) = rest.split_at_mut(width_px * BYTES_PER_PIXEL);
-            shadow.fill(left, 0, row);
-            shadow.fill(right, margin_px + width_px, row);
-            let columns = middle
-                .as_chunks_mut::<BYTES_PER_PIXEL>()
-                .0
-                .iter_mut()
-                .zip(pixels.as_chunks::<BYTES_PER_PIXEL>().0);
-            for (column, (out, [red, green, blue, alpha])) in columns.enumerate() {
+            let left_end = margin_px * BYTES_PER_PIXEL;
+            let right_start = left_end + width_px * BYTES_PER_PIXEL;
+            out_row[..left_end].copy_from_slice(&around_row[..left_end]);
+            out_row[right_start..].copy_from_slice(&around_row[right_start..]);
+            let middle = out_row[left_end..right_start].as_chunks_mut::<BYTES_PER_PIXEL>().0;
+            let pixels = pixels.as_chunks::<BYTES_PER_PIXEL>().0;
+            for (out, [red, green, blue, alpha]) in middle.iter_mut().zip(pixels) {
                 *out = [*blue, *green, *red, *alpha];
-                if *alpha < u8::MAX && self.is_floating {
-                    let below = f32::from(shadow.alpha(margin_px + column, row));
-                    let free = 1.0 - f32::from(*alpha) / f32::from(u8::MAX);
-                    out[3] = alpha.saturating_add((below * free) as u8);
-                }
+            }
+            let corner_px = (self.corner_radius() * content.scale()).ceil() as usize;
+            if (corner_px..height_px.saturating_sub(corner_px)).contains(&content_row) {
+                continue;
+            }
+            for (column, out) in middle.iter_mut().enumerate().filter(|(_, out)| out[3] < u8::MAX) {
+                let below = f32::from(shadow.alpha(margin_px + column, row));
+                let free = 1.0 - f32::from(out[3]) / f32::from(u8::MAX);
+                out[3] = out[3].saturating_add((below * free) as u8);
             }
         }
     }
 }
 
+/// Keeps the shadow, which only changes when the window gets another size.
+#[derive(Default)]
+pub struct ShadowCache {
+    drawn: Option<(Shadow, Vec<u8>)>,
+}
+
+impl ShadowCache {
+    /// Returns the shadow and the pixels around the content, which are empty where the content is.
+    fn around(&mut self, frame: &Frame, content: &Canvas) -> (Shadow, &[u8]) {
+        let shadow = Shadow::new(frame, content);
+        if self.drawn.as_ref().is_none_or(|(drawn, _)| *drawn != shadow) {
+            let margin_px = frame.margin_px(content.scale());
+            let (width_px, height_px) = (content.width_px() as usize, content.height_px() as usize);
+            let row_bytes = (width_px + margin_px * 2) * BYTES_PER_PIXEL;
+            let mut pixels = vec![0; row_bytes * (height_px + margin_px * 2)];
+            for (row, out_row) in pixels.chunks_exact_mut(row_bytes.max(1)).enumerate() {
+                if (margin_px..margin_px + height_px).contains(&row) {
+                    let (left, rest) = out_row.split_at_mut(margin_px * BYTES_PER_PIXEL);
+                    shadow.fill(left, 0, row);
+                    shadow.fill(&mut rest[width_px * BYTES_PER_PIXEL..], margin_px + width_px, row);
+                } else {
+                    shadow.fill(out_row, 0, row);
+                }
+            }
+            self.drawn = Some((shadow, pixels));
+        }
+        let pixels = self.drawn.as_ref().map_or(&[][..], |(_, pixels)| pixels);
+        (shadow, pixels)
+    }
+}
+
 /// The dark area that makes a window stand out from what is behind it.
+#[derive(Clone, Copy, PartialEq)]
 struct Shadow {
     middle_px: Point,
     /// From the middle to where the round corners begin.
@@ -132,7 +171,7 @@ struct Shadow {
 impl Shadow {
     fn new(frame: &Frame, content: &Canvas) -> Self {
         let scale = content.scale();
-        let margin_px = (frame.margin() as f32 * scale).round();
+        let margin_px = frame.margin_px(scale) as f32;
         let half = Size::new(content.width_px() as f32 / 2.0, content.height_px() as f32 / 2.0);
         let radius_px = frame.corner_radius() * scale;
         Self {
@@ -204,7 +243,7 @@ mod tests {
         content.clip_corners(frame.corner_radius());
         let outer = frame.outer_size();
         let mut out = vec![9; (outer.width * outer.height) as usize * BYTES_PER_PIXEL];
-        frame.compose(&content, &mut out);
+        frame.compose(&content, &mut ShadowCache::default(), &mut out);
         let pixel = |x: usize, y: usize| {
             let start = (y * outer.width as usize + x) * BYTES_PER_PIXEL;
             [out[start], out[start + 1], out[start + 2], out[start + 3]]

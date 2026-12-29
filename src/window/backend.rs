@@ -19,6 +19,9 @@ use smithay_client_toolkit::{
     delegate_dispatch2, delegate_registry,
     dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
+    primary_selection::{
+        PrimarySelectionManagerState, device::PrimarySelectionDeviceHandler, selection::PrimarySelectionSourceHandler,
+    },
     reexports::{
         calloop::{EventLoop, LoopHandle, channel, ping},
         calloop_wayland_source::WaylandSource,
@@ -35,6 +38,10 @@ use smithay_client_toolkit::{
             fractional_scale::v1::client::{
                 wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
                 wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+            },
+            primary_selection::zv1::client::{
+                zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+                zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
             },
             viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
         },
@@ -61,7 +68,7 @@ use super::{
     App, Waker, WindowOptions,
     clipboard::Clipboard,
     copied::{Copied, FILE_TYPES, TEXT_TYPES},
-    frame::{Frame, edge_cursor},
+    frame::{Frame, ShadowCache, edge_cursor},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
     ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
 };
@@ -156,6 +163,9 @@ pub struct Backend {
     shm: Shm,
     pool: SlotPool,
     clipboard: Clipboard,
+    shadow: ShadowCache,
+    /// The last picture the desktop got.
+    shown: Option<(Frame, Canvas)>,
     window: Window,
     viewport: Option<WpViewport>,
 
@@ -204,6 +214,7 @@ where
     let shm = Shm::bind(&globals, &queue).map_err(failed("the desktop takes no pictures"))?;
     let data_devices =
         DataDeviceManagerState::bind(&globals, &queue).map_err(failed("the desktop has no clipboard"))?;
+    let marked = PrimarySelectionManagerState::bind(&globals, &queue).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&queue, 1..=1, Silent).ok();
     let scales: Option<WpFractionalScaleManagerV1> = globals.bind(&queue, 1..=1, Silent).ok();
 
@@ -250,7 +261,9 @@ where
         activation: ActivationState::bind(&globals, &queue).ok(),
         shm,
         pool,
-        clipboard: Clipboard::new(data_devices, pasted),
+        clipboard: Clipboard::new(data_devices, marked, pasted),
+        shadow: ShadowCache::default(),
+        shown: None,
         window,
         viewport,
         keyboard: None,
@@ -341,7 +354,7 @@ impl Backend {
         }
         self.needs_drawing = false;
         let canvas = self.draw_content();
-        if let Err(error) = self.present(&canvas) {
+        if let Err(error) = self.present(canvas) {
             error!(%error, "Could not show the window");
         }
     }
@@ -406,6 +419,8 @@ impl Backend {
             Request::Copy(text) => self.clipboard.copy(Copied::Text(text), self.last_serial, &self.queue),
             Request::CopyFiles(files) => self.clipboard.copy(Copied::Files(files), self.last_serial, &self.queue),
             Request::Paste => self.clipboard.paste(&TEXT_TYPES),
+            Request::OfferMarked(text) => self.clipboard.mark(text, self.last_serial, &self.queue),
+            Request::PasteMarked => self.clipboard.paste_marked(),
             Request::PasteFiles => self.clipboard.paste(&FILE_TYPES),
         }
     }
@@ -425,32 +440,39 @@ impl Backend {
         }
     }
 
-    /// Hands the finished picture to the desktop.
-    fn present(&mut self, content: &Canvas) -> Result<(), Box<dyn Error>> {
-        let frame = self.window_frame();
-        let mut rounded;
-        let content = if frame.corner_radius() > 0.0 {
-            rounded = content.clone();
-            rounded.clip_corners(frame.corner_radius());
-            &rounded
-        } else {
-            content
-        };
-        let margin = frame.margin();
-        let margin_px = (margin as f32 * self.scale).round() as i32;
-        let width_px = content.width_px() as i32 + margin_px * 2;
-        let height_px = content.height_px() as i32 + margin_px * 2;
-        let row_bytes = width_px * BYTES_PER_PIXEL;
-        let (buffer, pixels) = self
-            .pool
-            .create_buffer(width_px, height_px, row_bytes, wl_shm::Format::Argb8888)?;
-        frame.compose(content, pixels);
-
+    fn show_title(&mut self) {
         let title = self.app.title();
         if title != self.title {
             self.window.set_title(title.clone());
             self.title = title;
         }
+    }
+
+    /// Hands the finished picture to the desktop.
+    fn present(&mut self, mut content: Canvas) -> Result<(), Box<dyn Error>> {
+        self.show_title();
+        let frame = self.window_frame();
+        content.clip_corners(frame.corner_radius());
+        let margin_px = frame.margin_px(self.scale) as i32;
+        let width_px = content.width_px() as i32 + margin_px * 2;
+        let height_px = content.height_px() as i32 + margin_px * 2;
+        let (damage_top, damage_height) = match &self.shown {
+            Some((shown_frame, shown)) if *shown_frame == frame && shown.scale() == content.scale() => {
+                let Some((first, last)) = content.changed_rows(shown) else {
+                    // The desktop still waits for an answer when only the state of the window changed.
+                    self.window.commit();
+                    return Ok(());
+                };
+                (margin_px + first as i32, (last - first + 1) as i32)
+            }
+            _ => (0, height_px),
+        };
+        let row_bytes = width_px * BYTES_PER_PIXEL;
+        let (buffer, pixels) = self
+            .pool
+            .create_buffer(width_px, height_px, row_bytes, wl_shm::Format::Argb8888)?;
+        frame.compose(&content, &mut self.shadow, pixels);
+        self.shown = Some((frame, content));
         let surface = self.window.wl_surface();
         let outer = frame.outer_size();
         match &self.viewport {
@@ -458,12 +480,13 @@ impl Backend {
             None => surface.set_buffer_scale(self.scale as i32),
         }
         let (width, height) = (self.size.width as u32, self.size.height as u32);
+        let margin = frame.margin();
         self.window.set_window_geometry(margin, margin, width, height);
         let grab = frame.grab_area().translated(margin as f32, margin as f32);
         let region = Region::new(&self.compositor)?;
         region.add(grab.x as i32, grab.y as i32, grab.width as i32, grab.height as i32);
         surface.set_input_region(Some(region.wl_region()));
-        surface.damage_buffer(0, 0, width_px, height_px);
+        surface.damage_buffer(0, damage_top, width_px, damage_height);
         surface.frame(&self.queue, FrameCallbackData(surface.clone()));
         self.is_waiting_for_frame = true;
         buffer.attach_to(surface)?;
@@ -627,10 +650,7 @@ impl SeatHandler for Backend {
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
 
     fn new_capability(&mut self, _: &Connection, queue: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
-        if !self.clipboard.has_device() {
-            let device = self.clipboard.manager().get_data_device(queue, &seat);
-            self.clipboard.set_device(Some(device));
-        }
+        self.clipboard.follow_seat(&seat, queue);
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             let on_repeat = Box::new(|backend: &mut Self, _: &WlKeyboard, event| backend.press_key(event));
             let handle = self.loop_handle.clone();
@@ -674,7 +694,7 @@ impl SeatHandler for Backend {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {
-        self.clipboard.set_device(None);
+        self.clipboard.leave_seat();
     }
 }
 
@@ -775,6 +795,27 @@ impl DataSourceHandler for Backend {
     fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
 
     fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+}
+
+impl PrimarySelectionDeviceHandler for Backend {
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &ZwpPrimarySelectionDeviceV1) {}
+}
+
+impl PrimarySelectionSourceHandler for Backend {
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &ZwpPrimarySelectionSourceV1,
+        kind: String,
+        pipe: WritePipe,
+    ) {
+        self.clipboard.send_marked(&kind, pipe);
+    }
+
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &ZwpPrimarySelectionSourceV1) {
+        self.clipboard.forget_marked(source);
+    }
 }
 
 impl ActivationHandler for Backend {

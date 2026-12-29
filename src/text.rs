@@ -1,8 +1,10 @@
 //! Measuring and drawing text.
 
+use std::{collections::HashMap, rc::Rc};
+
 use cosmic_text::{
     Attrs, Buffer, Color as GlyphColor, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics, Shaping,
-    SwashCache, Weight as FontWeight, Wrap,
+    Style as FontSlant, SwashCache, Weight as FontWeight, Wrap,
 };
 
 use unicode_width::UnicodeWidthStr;
@@ -14,7 +16,7 @@ pub(crate) const LINE_HEIGHT_RATIO: f32 = 1.3;
 const INTERFACE_FONTS: &[&str] = &["Adwaita Sans", "Inter", "Cantarell", "Noto Sans"];
 const MONOSPACE_FONTS: &[&str] = &["Adwaita Mono", "JetBrains Mono", "Source Code Pro", "DejaVu Sans Mono"];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FontKind {
     #[default]
     Interface,
@@ -22,7 +24,7 @@ pub enum FontKind {
     Monospace,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Weight {
     #[default]
     Regular,
@@ -55,6 +57,7 @@ pub struct TextStyle {
     pub color: Color,
     pub align: Align,
     pub font: FontKind,
+    pub is_italic: bool,
 }
 
 impl TextStyle {
@@ -65,6 +68,7 @@ impl TextStyle {
             color,
             align: Align::Start,
             font: FontKind::default(),
+            is_italic: false,
         }
     }
 
@@ -82,12 +86,72 @@ impl TextStyle {
     }
 }
 
+/// What happens to text that is wider than its space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Fit {
+    Free,
+    Cut,
+    Wrapped,
+}
+
+impl Fit {
+    fn rules(self) -> (Wrap, Ellipsize) {
+        match self {
+            Self::Free => (Wrap::None, Ellipsize::None),
+            Self::Cut => (Wrap::None, Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+            Self::Wrapped => (Wrap::WordOrGlyph, Ellipsize::None),
+        }
+    }
+}
+
+/// Everything that decides where the letters of a text go.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ShapeKey {
+    text: String,
+    weight: Weight,
+    font: FontKind,
+    is_italic: bool,
+    size_bits: u32,
+    line_height_bits: u32,
+    width_bits: Option<u32>,
+    fit: Fit,
+}
+
+/// Remembers laid out text, because most of it is the same in the next picture.
+#[derive(Default)]
+struct ShapedLines {
+    recent: HashMap<ShapeKey, Rc<Buffer>>,
+    older: HashMap<ShapeKey, Rc<Buffer>>,
+}
+
+impl ShapedLines {
+    /// When this many are recent, the ones that were not used since the last time are dropped.
+    const MAX_RECENT: usize = 1000;
+
+    fn get(&mut self, key: &ShapeKey) -> Option<Rc<Buffer>> {
+        if let Some(buffer) = self.recent.get(key) {
+            return Some(buffer.clone());
+        }
+        let (key, buffer) = self.older.remove_entry(key)?;
+        self.insert(key, buffer.clone());
+        Some(buffer)
+    }
+
+    fn insert(&mut self, key: ShapeKey, buffer: Rc<Buffer>) {
+        if self.recent.len() >= Self::MAX_RECENT {
+            self.older = std::mem::take(&mut self.recent);
+        }
+        self.recent.insert(key, buffer);
+    }
+}
+
 /// Holds the installed fonts and the glyphs drawn so far.
 pub struct TextEngine {
     pub(crate) fonts: FontSystem,
     pub(crate) glyphs: SwashCache,
     interface: Family<'static>,
     monospace: Family<'static>,
+    shaped: ShapedLines,
 }
 
 impl Default for TextEngine {
@@ -114,6 +178,7 @@ impl TextEngine {
             glyphs: SwashCache::new(),
             interface,
             monospace,
+            shaped: ShapedLines::default(),
         }
     }
 
@@ -125,35 +190,54 @@ impl TextEngine {
     }
 
     /// Lays out one line, cut with an ellipsis when it is wider than allowed.
-    fn line(&mut self, text: &str, style: TextStyle, scale: f32, max_width: Option<f32>) -> Buffer {
-        let end = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
-        self.lay_out(text, style, scale, max_width, (Wrap::None, end))
+    fn line(&mut self, text: &str, style: TextStyle, scale: f32, max_width: Option<f32>) -> Rc<Buffer> {
+        self.lay_out(text, style, scale, max_width, Fit::Cut)
     }
 
-    fn lay_out(
+    fn lay_out(&mut self, text: &str, style: TextStyle, scale: f32, max_width: Option<f32>, fit: Fit) -> Rc<Buffer> {
+        let line_height_px = style.size * scale * LINE_HEIGHT_RATIO;
+        let max_width_px = max_width.map(|width| (width * scale).ceil());
+        self.shape(text, style, (style.size * scale, line_height_px), max_width_px, fit)
+    }
+
+    /// Lays out text with the given letter size and line height, or finds what was laid out before.
+    fn shape(
         &mut self,
         text: &str,
         style: TextStyle,
-        scale: f32,
-        max_width: Option<f32>,
-        (wrap, ellipsize): (Wrap, Ellipsize),
-    ) -> Buffer {
-        let size_px = style.size * scale;
-        let mut buffer = Buffer::new_empty(Metrics::new(size_px, size_px * LINE_HEIGHT_RATIO));
+        (size_px, line_height_px): (f32, f32),
+        max_width_px: Option<f32>,
+        fit: Fit,
+    ) -> Rc<Buffer> {
+        let key = ShapeKey {
+            text: text.to_owned(),
+            weight: style.weight,
+            font: style.font,
+            is_italic: style.is_italic,
+            size_bits: size_px.to_bits(),
+            line_height_bits: line_height_px.to_bits(),
+            width_bits: max_width_px.map(f32::to_bits),
+            fit,
+        };
+        if let Some(buffer) = self.shaped.get(&key) {
+            return buffer;
+        }
+        let (wrap, ellipsize) = fit.rules();
+        let mut buffer = Buffer::new_empty(Metrics::new(size_px, line_height_px));
         buffer.set_wrap(wrap);
         buffer.set_ellipsize(ellipsize);
-        buffer.set_size(max_width.map(|width| (width * scale).ceil()), None);
-        let attributes = Attrs::new()
-            .family(self.family(style.font))
-            .weight(style.weight.font_weight());
+        buffer.set_size(max_width_px, None);
+        let attributes = self.attributes(style);
         buffer.set_text(text, &attributes, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fonts, false);
+        let buffer = Rc::new(buffer);
+        self.shaped.insert(key, buffer.clone());
         buffer
     }
 
     /// Splits a paragraph into lines, where the last allowed line holds all the text that is left.
     pub fn wrap(&mut self, text: &str, style: TextStyle, width: f32, max_lines: usize) -> Vec<String> {
-        let buffer = self.lay_out(text, style, 1.0, Some(width), (Wrap::WordOrGlyph, Ellipsize::None));
+        let buffer = self.lay_out(text, style, 1.0, Some(width), Fit::Wrapped);
         let mut lines: Vec<String> = Vec::new();
         for run in buffer.layout_runs() {
             let start = run.glyphs.iter().map(|glyph| glyph.start).min().unwrap_or_default();
@@ -173,7 +257,7 @@ impl TextEngine {
 
     /// Returns where a caret can stand in one line, as the byte in the text and the distance from the start.
     pub fn caret_stops(&mut self, text: &str, style: TextStyle) -> Vec<(usize, f32)> {
-        let buffer = self.lay_out(text, style, 1.0, None, (Wrap::None, Ellipsize::None));
+        let buffer = self.lay_out(text, style, 1.0, None, Fit::Free);
         let mut stops = vec![(0, 0.0)];
         for glyph in buffer.layout_runs().flat_map(|run| run.glyphs.iter()) {
             stops.push((glyph.end, glyph.x + glyph.w));
@@ -183,30 +267,26 @@ impl TextEngine {
         stops
     }
 
+    /// Returns which font to use for a text.
+    fn attributes(&self, style: TextStyle) -> Attrs<'static> {
+        let slant = if style.is_italic {
+            FontSlant::Italic
+        } else {
+            FontSlant::Normal
+        };
+        Attrs::new()
+            .family(self.family(style.font))
+            .weight(style.weight.font_weight())
+            .style(slant)
+    }
+
     /// Draws text in columns of a fixed width from the top left corner of its first cell.
     pub fn draw_cells(&mut self, canvas: &mut Canvas, text: &str, at: Point, cell: Size, style: TextStyle) {
         let scale = canvas.scale();
-        let size_px = style.size * scale;
-        let mut buffer = Buffer::new_empty(Metrics::new(size_px, cell.height * scale));
-        buffer.set_wrap(Wrap::None);
-        let attributes = Attrs::new().family(self.monospace).weight(style.weight.font_weight());
-        buffer.set_text(text, &attributes, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.fonts, false);
+        let sizes_px = (style.size * scale, cell.height * scale);
+        let buffer = self.shape(text, style, sizes_px, None, Fit::Free);
         let origin_px = ((at.x * scale).round() as i32, (at.y * scale).round() as i32);
-        // Each letter stands at the start of its cell, however wide the font makes it.
-        for run in buffer.layout_runs() {
-            for glyph in run.glyphs {
-                let mut glyph = glyph.clone();
-                glyph.x = run.text[..glyph.start].width() as f32 * cell.width * scale;
-                let place = glyph.physical((0.0, run.line_y), 1.0);
-                let color = solid(style.color);
-                let Self { fonts, glyphs, .. } = self;
-                glyphs.with_pixels(fonts, place.cache_key, color, |x, y, color| {
-                    let (x, y) = (origin_px.0 + place.x + x, origin_px.1 + place.y + y);
-                    canvas.blend_pixel(x, y, faded(color, style.color.alpha));
-                });
-            }
-        }
+        self.paint(canvas, &buffer, origin_px, style.color, Some(cell.width * scale));
     }
 
     /// Returns the space one line of text needs.
@@ -243,22 +323,32 @@ impl TextEngine {
         let line_height_px = style.size * scale * LINE_HEIGHT_RATIO;
         let left_px = (rect.x * scale + shift_px).round() as i32;
         let top_px = (rect.y * scale + (rect.height * scale - line_height_px) / 2.0).round() as i32;
-        self.paint(canvas, buffer, (left_px, top_px), style.color);
+        self.paint(canvas, &buffer, (left_px, top_px), style.color, None);
     }
 
-    fn paint(&mut self, canvas: &mut Canvas, mut buffer: Buffer, origin_px: (i32, i32), color: Color) {
-        let (left_px, top_px) = origin_px;
-        let opacity = color.alpha;
-        let color = solid(color);
+    /// Draws laid out text, where each letter stands at the start of its cell if there are cells.
+    fn paint(
+        &mut self,
+        canvas: &mut Canvas,
+        buffer: &Buffer,
+        origin_px: (i32, i32),
+        color: Color,
+        cell_width_px: Option<f32>,
+    ) {
         let Self { fonts, glyphs, .. } = self;
-        buffer.draw(fonts, glyphs, color, |x, y, width, height, color| {
-            let color = faded(color, opacity);
-            for row in 0..height as i32 {
-                for column in 0..width as i32 {
-                    canvas.blend_pixel(left_px + x + column, top_px + y + row, color);
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let mut glyph = glyph.clone();
+                if let Some(width) = cell_width_px {
+                    glyph.x = run.text[..glyph.start].width() as f32 * width;
                 }
+                let place = glyph.physical((0.0, run.line_y), 1.0);
+                let (left, top) = (origin_px.0 + place.x, origin_px.1 + place.y);
+                glyphs.with_pixels(fonts, place.cache_key, solid(color), |x, y, shade| {
+                    canvas.blend_pixel(left + x, top + y, faded(shade, color.alpha));
+                });
             }
-        });
+        }
     }
 }
 
@@ -285,6 +375,25 @@ mod tests {
         let mut engine = TextEngine::new();
         let style = TextStyle::new(14.0, Color::WHITE);
         assert!(engine.measure("Settings", style).width > engine.measure("Set", style).width);
+    }
+
+    #[test]
+    fn remembered_text_looks_the_same_and_does_not_pile_up() {
+        let mut engine = TextEngine::new();
+        let style = TextStyle::new(14.0, Color::WHITE);
+        let picture = |engine: &mut TextEngine| {
+            let mut canvas = Canvas::new(Size::new(90.0, 30.0), 1.0);
+            engine.draw(&mut canvas, "Settings", Rect::new(0.0, 0.0, 90.0, 30.0), style);
+            canvas.pixels().to_vec()
+        };
+        let first = picture(&mut engine);
+        assert!(first == picture(&mut engine));
+        for number in 0..ShapedLines::MAX_RECENT * 3 {
+            engine.measure(&number.to_string(), style);
+        }
+        let remembered = engine.shaped.recent.len() + engine.shaped.older.len();
+        assert!(remembered <= ShapedLines::MAX_RECENT * 2);
+        assert!(first == picture(&mut engine));
     }
 
     #[test]

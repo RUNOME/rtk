@@ -7,6 +7,8 @@ use resvg::tiny_skia::{
 
 use crate::{Color, Point, Rect, Size};
 
+const BYTES_PER_PIXEL: usize = 4;
+
 /// Control point distance that makes a cubic curve follow a quarter circle.
 const QUARTER_CIRCLE_CONTROL: f32 = 0.552_284_8;
 
@@ -57,6 +59,13 @@ fn blend(over: PremultipliedColorU8, under: PremultipliedColorU8) -> Option<Prem
         mix(over.blue(), under.blue()).min(alpha),
         alpha,
     )
+}
+
+/// Keeps only a share of a pixel, where 255 is all of it.
+fn thinned(pixel: PremultipliedColorU8, share: u8) -> PremultipliedColorU8 {
+    let keep = |channel: u8| (u16::from(channel) * u16::from(share) / u16::from(u8::MAX)) as u8;
+    let (red, green, blue) = (keep(pixel.red()), keep(pixel.green()), keep(pixel.blue()));
+    PremultipliedColorU8::from_rgba(red, green, blue, keep(pixel.alpha())).unwrap_or(PremultipliedColorU8::TRANSPARENT)
 }
 
 impl Canvas {
@@ -114,6 +123,19 @@ impl Canvas {
     /// Returns the pixels as premultiplied red, green, blue and alpha bytes.
     pub fn pixels(&self) -> &[u8] {
         self.pixmap.data()
+    }
+
+    /// Returns the first and the last row that differ from another picture of the same size.
+    pub fn changed_rows(&self, before: &Self) -> Option<(usize, usize)> {
+        let row_bytes = self.pixmap.width() as usize * BYTES_PER_PIXEL;
+        let mut rows = self
+            .pixels()
+            .chunks_exact(row_bytes)
+            .zip(before.pixels().chunks_exact(row_bytes));
+        let is_changed = |(now, before): (&[u8], &[u8])| now != before;
+        let first = rows.position(is_changed)?;
+        let after = rows.rposition(is_changed).map_or(0, |row| row + 1);
+        Some((first, first + after))
     }
 
     fn transform(&self) -> Transform {
@@ -230,14 +252,41 @@ impl Canvas {
         let Some(path) = rounded_path(whole, radius).filter(|_| radius > 0.0) else {
             return;
         };
-        if let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) {
-            mask.fill_path(&path, FillRule::Winding, true, self.transform());
-            self.pixmap.apply_mask(&mask);
+        let (width_px, height_px) = (self.pixmap.width(), self.pixmap.height());
+        let corner_px = ((radius * self.fit.sx.max(self.fit.sy)).ceil() as u32)
+            .min(width_px.div_ceil(2))
+            .min(height_px.div_ceil(2));
+        // Only the corners change, so the rest of a large window is not touched.
+        for left in [0, width_px - corner_px] {
+            for top in [0, height_px - corner_px] {
+                self.clip_part(&path, (left, top), corner_px);
+            }
+        }
+    }
+
+    /// Removes what is outside a path in one square of the canvas.
+    fn clip_part(&mut self, path: &Path, (left, top): (u32, u32), side_px: u32) {
+        let Some(mut mask) = Mask::new(side_px, side_px) else {
+            return;
+        };
+        let place = self.transform().post_translate(-(left as f32), -(top as f32));
+        mask.fill_path(path, FillRule::Winding, true, place);
+        let width_px = self.pixmap.width();
+        let pixels = self.pixmap.pixels_mut();
+        for (row, shares) in (top..).zip(mask.data().chunks_exact(side_px as usize)) {
+            let start = (row * width_px + left) as usize;
+            for (pixel, share) in pixels[start..].iter_mut().zip(shares) {
+                *pixel = thinned(*pixel, *share);
+            }
         }
     }
 
     /// Blends one real pixel, ignoring positions outside the canvas.
     pub(crate) fn blend_pixel(&mut self, x: i32, y: i32, color: Color) {
+        // Most pixels around a letter are empty.
+        if color.alpha == 0 {
+            return;
+        }
         let (left, top) = self.origin_px;
         let (Ok(x), Ok(y)) = (u32::try_from(x - left), u32::try_from(y - top)) else {
             return;
@@ -286,6 +335,30 @@ mod tests {
         canvas.fill_rounded(Rect::new(0.0, 0.0, 40.0, 40.0), 20.0, Color::WHITE);
         assert_eq!(alpha_at(&canvas, 0, 0), 0);
         assert_eq!(alpha_at(&canvas, 20, 20), u8::MAX);
+    }
+
+    #[test]
+    fn clipping_leaves_a_round_corner_and_everything_else() {
+        let mut canvas = Canvas::new(Size::new(60.0, 40.0), 1.0);
+        canvas.fill(Rect::new(0.0, 0.0, 60.0, 40.0), Color::WHITE);
+        canvas.clip_corners(10.0);
+        for (x, y) in [(0, 0), (59, 0), (0, 39), (59, 39)] {
+            assert_eq!(alpha_at(&canvas, x, y), 0);
+        }
+        for (x, y) in [(10, 0), (0, 10), (5, 5), (59, 29), (30, 20)] {
+            assert_eq!(alpha_at(&canvas, x, y), u8::MAX);
+        }
+    }
+
+    #[test]
+    fn changed_rows_are_found() {
+        let before = Canvas::new(Size::new(20.0, 20.0), 1.0);
+        let mut now = before.clone();
+        assert_eq!(now.changed_rows(&before), None);
+        now.fill(Rect::new(3.0, 4.0, 2.0, 1.0), Color::WHITE);
+        assert_eq!(now.changed_rows(&before), Some((4, 4)));
+        now.fill(Rect::new(3.0, 19.0, 2.0, 1.0), Color::WHITE);
+        assert_eq!(now.changed_rows(&before), Some((4, 19)));
     }
 
     #[test]

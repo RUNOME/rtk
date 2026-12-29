@@ -1,25 +1,31 @@
 //! Copies text and files to other programs and gets them from there.
 
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     thread,
 };
 
 use smithay_client_toolkit::{
     data_device_manager::{
-        DataDeviceManagerState, WritePipe, data_device::DataDevice, data_offer::SelectionOffer,
-        data_source::CopyPasteSource,
+        DataDeviceManagerState, ReadPipe, WritePipe, data_device::DataDevice, data_source::CopyPasteSource,
+    },
+    primary_selection::{
+        PrimarySelectionManagerState, device::PrimarySelectionDevice, selection::PrimarySelectionSource,
     },
     reexports::{
         calloop::channel::Sender,
-        client::{QueueHandle, protocol::wl_data_source::WlDataSource},
+        client::{
+            QueueHandle,
+            protocol::{wl_data_source::WlDataSource, wl_seat::WlSeat},
+        },
+        protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
     },
 };
 use tracing::warn;
 
 use super::{
     backend::Backend,
-    copied::{Copied, read},
+    copied::{Copied, TEXT_TYPES, read},
     input::Event,
 };
 
@@ -30,30 +36,54 @@ pub struct Clipboard {
     manager: DataDeviceManagerState,
     device: Option<DataDevice>,
     copied: Option<(CopyPasteSource, Copied)>,
+    /// None on desktops that do not paste with the middle button.
+    marked: Option<Marked>,
     pasted: Sender<Event>,
+}
+
+/// The text that the middle button pastes.
+struct Marked {
+    manager: PrimarySelectionManagerState,
+    device: Option<PrimarySelectionDevice>,
+    offered: Option<(PrimarySelectionSource, Copied)>,
 }
 
 impl Clipboard {
     /// What is pasted arrives on the channel.
-    pub fn new(manager: DataDeviceManagerState, pasted: Sender<Event>) -> Self {
+    pub fn new(
+        manager: DataDeviceManagerState,
+        marked_manager: Option<PrimarySelectionManagerState>,
+        pasted: Sender<Event>,
+    ) -> Self {
         Self {
             manager,
             device: None,
             copied: None,
+            marked: marked_manager.map(|manager| Marked {
+                manager,
+                device: None,
+                offered: None,
+            }),
             pasted,
         }
     }
 
-    pub fn manager(&self) -> &DataDeviceManagerState {
-        &self.manager
+    /// Uses the first keyboard and pointer there are.
+    pub fn follow_seat(&mut self, seat: &WlSeat, queue: &QueueHandle<Backend>) {
+        if self.device.is_some() {
+            return;
+        }
+        self.device = Some(self.manager.get_data_device(queue, seat));
+        if let Some(marked) = &mut self.marked {
+            marked.device = Some(marked.manager.get_selection_device(queue, seat));
+        }
     }
 
-    pub fn has_device(&self) -> bool {
-        self.device.is_some()
-    }
-
-    pub fn set_device(&mut self, device: Option<DataDevice>) {
-        self.device = device;
+    pub fn leave_seat(&mut self) {
+        self.device = None;
+        if let Some(marked) = &mut self.marked {
+            marked.device = None;
+        }
     }
 
     /// Offers something, which needs the number of the key or button press that caused it.
@@ -71,19 +101,59 @@ impl Clipboard {
         self.copied.take_if(|(source, _)| source.inner() == replaced);
     }
 
-    /// Hands what was copied to a program that wants it.
-    pub fn send(&self, kind: &str, pipe: WritePipe) {
-        let Some((_, copied)) = &self.copied else {
+    /// Offers marked text to the middle button.
+    pub fn mark(&mut self, text: String, serial: u32, queue: &QueueHandle<Backend>) {
+        let Some(marked) = &mut self.marked else {
             return;
         };
-        let content = copied.write(kind);
-        in_background("copy", move || {
-            let mut pipe = pipe;
-            // The other program may stop reading, which is up to it.
-            if let Err(error) = pipe.write_all(content.as_bytes()) {
-                warn!(%error, "Another program did not take everything that was copied");
-            }
-        });
+        let Some(device) = &marked.device else {
+            return;
+        };
+        let text = Copied::Text(text);
+        let source = marked.manager.create_selection_source(queue, text.types());
+        source.set_selection(device, serial);
+        marked.offered = Some((source, text));
+    }
+
+    /// Drops marked text after another program marked some.
+    pub fn forget_marked(&mut self, replaced: &ZwpPrimarySelectionSourceV1) {
+        if let Some(marked) = &mut self.marked {
+            marked.offered.take_if(|(source, _)| source.inner() == replaced);
+        }
+    }
+
+    pub fn send_marked(&self, kind: &str, pipe: WritePipe) {
+        let offered = self.marked.as_ref().and_then(|marked| marked.offered.as_ref());
+        if let Some((_, text)) = offered {
+            write(pipe, text.write(kind));
+        }
+    }
+
+    /// Asks for the text that was marked last.
+    pub fn paste_marked(&self) {
+        let Some(marked) = &self.marked else {
+            return;
+        };
+        if let Some((_, text)) = &marked.offered {
+            let kind = TEXT_TYPES[0];
+            deliver(&self.pasted, kind, &text.write(kind));
+            return;
+        }
+        let offer = marked
+            .device
+            .as_ref()
+            .and_then(|device| device.data().selection_offer());
+        if let Some(offer) = offer {
+            let kind = offer.with_mime_types(|offered| first_offered(&TEXT_TYPES, offered));
+            self.receive(kind, |kind| offer.receive(kind));
+        }
+    }
+
+    /// Hands what was copied to a program that wants it.
+    pub fn send(&self, kind: &str, pipe: WritePipe) {
+        if let Some((_, copied)) = &self.copied {
+            write(pipe, copied.write(kind));
+        }
     }
 
     /// Asks for what was copied last, in the first of the given forms there is.
@@ -98,19 +168,16 @@ impl Clipboard {
         }
         let offer = self.device.as_ref().and_then(|device| device.data().selection_offer());
         if let Some(offer) = offer {
-            self.receive(&offer, kinds);
+            let kind = offer.with_mime_types(|offered| first_offered(kinds, offered));
+            self.receive(kind, |kind| offer.receive(kind).map_err(io::Error::other));
         }
     }
 
-    fn receive(&self, offer: &SelectionOffer, kinds: &[&'static str]) {
-        let kind = offer.with_mime_types(|offered| {
-            let is_offered = |kind: &&&str| offered.iter().any(|other| other == **kind);
-            kinds.iter().find(is_offered).copied()
-        });
+    fn receive(&self, kind: Option<&'static str>, open: impl FnOnce(String) -> io::Result<ReadPipe>) {
         let Some(kind) = kind else {
             return;
         };
-        let pipe = match offer.receive(kind.to_owned()) {
+        let pipe = match open(kind.to_owned()) {
             Ok(pipe) => pipe,
             Err(error) => {
                 warn!(%error, "Could not ask for what was copied");
@@ -127,6 +194,21 @@ impl Clipboard {
             }
         });
     }
+}
+
+/// Returns the first of the wanted forms that another program offers.
+fn first_offered(kinds: &[&'static str], offered: &[String]) -> Option<&'static str> {
+    let is_offered = |kind: &&&str| offered.iter().any(|other| other == **kind);
+    kinds.iter().find(is_offered).copied()
+}
+
+fn write(mut pipe: WritePipe, content: String) {
+    in_background("copy", move || {
+        // The other program may stop reading, which is up to it.
+        if let Err(error) = pipe.write_all(content.as_bytes()) {
+            warn!(%error, "Another program did not take everything that was copied");
+        }
+    });
 }
 
 fn deliver(pasted: &Sender<Event>, kind: &str, content: &str) {

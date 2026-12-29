@@ -39,6 +39,10 @@ pub enum Request {
     Copy(String),
     /// The text arrives later as an event.
     Paste,
+    /// Lets the middle button paste a text that was only marked.
+    OfferMarked(String),
+    /// Asks for the text that was marked last, in this or another window.
+    PasteMarked,
     CopyFiles(CopiedFiles),
     /// The files arrive later as an event.
     PasteFiles,
@@ -91,6 +95,10 @@ pub struct Response {
     pub is_double_clicked: bool,
     /// Where the right button was pressed.
     pub menu_at: Option<Point>,
+    /// Where the middle button was pressed.
+    pub middle_at: Option<Point>,
+    /// Whether the left button came up again after it was pressed here.
+    pub is_released: bool,
     /// Where the left button went down, with the number of clicks in a row.
     pub pressed: Option<(Point, u32)>,
     pub is_focused: bool,
@@ -266,7 +274,7 @@ impl<'a> Ui<'a> {
             match button {
                 PointerButton::Left => response.pressed = Some((at, clicks)),
                 PointerButton::Right => response.menu_at = Some(at),
-                PointerButton::Middle => {}
+                PointerButton::Middle => response.middle_at = Some(at),
             }
             response.is_double_clicked |= button == PointerButton::Left && clicks == 2;
         }
@@ -278,6 +286,7 @@ impl<'a> Ui<'a> {
             _ => None,
         }) {
             self.memory.held = None;
+            response.is_released = true;
             response.is_clicked |= area.contains(at);
         }
     }
