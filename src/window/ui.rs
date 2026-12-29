@@ -1,0 +1,464 @@
+//! Draws a window and finds out what was clicked in the same go.
+
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    time::Duration,
+};
+
+pub use smithay_client_toolkit::seat::pointer::CursorIcon;
+
+use super::input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton};
+use crate::{Canvas, IconLoader, Point, Rect, TextEngine};
+
+/// Recognizes a control from one drawing to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Id(u64);
+
+impl Id {
+    pub fn new(name: impl Hash) -> Self {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        Self(hasher.finish())
+    }
+}
+
+/// What a program asks of its window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    /// The window follows the pointer until the button is released.
+    Move,
+    /// The desktop shows its own menu for the window.
+    ShowMenu(Point),
+    Minimize,
+    ToggleMaximize,
+    ToggleFullscreen,
+    Close,
+    Copy(String),
+    /// The text arrives later as an event.
+    Paste,
+}
+
+/// How the desktop shows the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowState {
+    pub is_active: bool,
+    pub is_maximized: bool,
+    pub is_fullscreen: bool,
+    pub is_tiled: bool,
+}
+
+impl WindowState {
+    /// Returns whether nothing holds the window at the edge of the screen.
+    pub fn is_floating(self) -> bool {
+        !self.is_maximized && !self.is_fullscreen && !self.is_tiled
+    }
+}
+
+/// What is kept between two drawings.
+#[derive(Debug, Default)]
+pub struct Memory {
+    held: Option<(Id, PointerButton)>,
+    focused: Option<Id>,
+    /// Whether the focus is marked, which it is once the keyboard moved it.
+    is_focus_shown: bool,
+    /// The controls the Tab key visits, in order.
+    stops: Vec<Id>,
+}
+
+/// What a program wants after one drawing.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub requests: Vec<Request>,
+    pub cursor: CursorIcon,
+    pub redraw_after: Option<Duration>,
+    /// Whether something changed that this drawing does not show yet.
+    pub is_outdated: bool,
+}
+
+/// What the pointer does with one control.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Response {
+    pub is_hovered: bool,
+    pub is_held: bool,
+    /// Whether the control was used, by pointer or keyboard.
+    pub is_clicked: bool,
+    pub is_double_clicked: bool,
+    /// Where the right button was pressed.
+    pub menu_at: Option<Point>,
+    /// Where the left button went down, with the number of clicks in a row.
+    pub pressed: Option<(Point, u32)>,
+    pub is_focused: bool,
+}
+
+/// One drawing of a window.
+pub struct Ui<'a> {
+    pub canvas: &'a mut Canvas,
+    pub text: &'a mut TextEngine,
+    pub icons: &'a mut IconLoader,
+    pub input: &'a mut Input,
+    pub window: WindowState,
+    /// The whole window.
+    pub area: Rect,
+    memory: &'a mut Memory,
+    outcome: Outcome,
+    /// Whether a menu or a question lies over what is drawn now.
+    is_covered: bool,
+    /// Whether a control under the pointer was found already.
+    is_pointer_taken: bool,
+    /// The part of the window that shows what is drawn now.
+    visible: Rect,
+}
+
+/// The parts that stay the same for every drawing of a window.
+pub struct Tools<'a> {
+    pub text: &'a mut TextEngine,
+    pub icons: &'a mut IconLoader,
+    pub memory: &'a mut Memory,
+}
+
+impl<'a> Ui<'a> {
+    pub fn new(
+        canvas: &'a mut Canvas,
+        tools: Tools<'a>,
+        input: &'a mut Input,
+        window: WindowState,
+        area: Rect,
+    ) -> Self {
+        tools.memory.stops.clear();
+        Self {
+            canvas,
+            text: tools.text,
+            icons: tools.icons,
+            input,
+            window,
+            area,
+            memory: tools.memory,
+            outcome: Outcome::default(),
+            is_covered: false,
+            is_pointer_taken: false,
+            visible: area,
+        }
+    }
+
+    /// Reacts to keys no control used and returns what the program asked for.
+    pub fn finish(mut self) -> Outcome {
+        while let Some(is_backward) = self.input.take(|event| match event {
+            Event::Key(press) if press.is(Modifiers::NONE, Keysym::Tab) => Some(false),
+            Event::Key(press) if press.is(Modifiers::SHIFT, Keysym::ISO_Left_Tab) => Some(true),
+            _ => None,
+        }) {
+            self.move_focus(is_backward);
+        }
+        let is_released = |event: &Event| matches!(event, Event::Release { .. });
+        if self.input.events.iter().any(is_released) {
+            self.memory.held = None;
+        }
+        self.outcome
+    }
+
+    fn move_focus(&mut self, is_backward: bool) {
+        let stops = &self.memory.stops;
+        if stops.is_empty() {
+            return;
+        }
+        let current = stops.iter().position(|stop| Some(*stop) == self.memory.focused);
+        let next = match (current, is_backward) {
+            (None, false) => 0,
+            (None, true) => stops.len() - 1,
+            (Some(index), false) => (index + 1) % stops.len(),
+            (Some(index), true) => (index + stops.len() - 1) % stops.len(),
+        };
+        self.memory.focused = Some(stops[next]);
+        self.memory.is_focus_shown = true;
+        self.refresh();
+    }
+
+    pub fn request(&mut self, request: Request) {
+        self.outcome.requests.push(request);
+    }
+
+    /// Draws once more, because something changed after it was drawn.
+    pub fn refresh(&mut self) {
+        self.outcome.is_outdated = true;
+    }
+
+    /// Draws again after some time, or earlier when something happens.
+    pub fn redraw_after(&mut self, time: Duration) {
+        let sooner = self.outcome.redraw_after.map_or(time, |other| other.min(time));
+        self.outcome.redraw_after = Some(sooner);
+    }
+
+    pub fn set_cursor(&mut self, cursor: CursorIcon) {
+        self.outcome.cursor = cursor;
+    }
+
+    pub fn focus(&mut self, id: Id) {
+        self.memory.focused = Some(id);
+    }
+
+    pub fn has_focus(&self, id: Id) -> bool {
+        self.memory.focused == Some(id) && !self.is_covered
+    }
+
+    /// Returns whether to mark the focused control for people who use the keyboard.
+    pub fn is_focus_shown(&self) -> bool {
+        self.memory.is_focus_shown && self.input.has_focus
+    }
+
+    /// Draws something that cannot be used while a menu or a question lies over it.
+    pub fn covered<T>(&mut self, is_covered: bool, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.is_covered;
+        self.is_covered |= is_covered;
+        let result = draw(self);
+        self.is_covered = before;
+        result
+    }
+
+    /// Draws something of which only the given area can be seen and used.
+    pub fn clipped<T>(&mut self, area: Rect, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let part = self.canvas.part(area);
+        let whole = std::mem::replace(self.canvas, part);
+        let before = self.visible;
+        self.visible = area.intersection(&before);
+        let result = draw(self);
+        self.visible = before;
+        let part = std::mem::replace(self.canvas, whole);
+        self.canvas.draw_part(&part);
+        result
+    }
+
+    /// Returns the pointer if it is over an area nothing else covers.
+    pub fn pointer_in(&self, rect: Rect) -> Option<Point> {
+        let is_inside = |point: &Point| rect.contains(*point) && self.visible.contains(*point);
+        self.input.pointer.filter(is_inside).filter(|_| !self.is_covered)
+    }
+
+    /// Lets the pointer use an area without the Tab key stopping there.
+    pub fn sense(&mut self, id: Id, rect: Rect) -> Response {
+        let mut response = Response::default();
+        let is_other_held = self.memory.held.is_some_and(|(held, _)| held != id);
+        if self.pointer_in(rect).is_some() && !self.is_pointer_taken && !is_other_held {
+            self.is_pointer_taken = true;
+            response.is_hovered = true;
+        }
+        if !self.is_covered {
+            self.follow_buttons(id, rect, &mut response);
+        }
+        response.is_held = self.memory.held == Some((id, PointerButton::Left));
+        response.is_focused = self.has_focus(id);
+        response
+    }
+
+    fn follow_buttons(&mut self, id: Id, rect: Rect, response: &mut Response) {
+        let area = rect.intersection(&self.visible);
+        while let Some((button, at, clicks)) = self.input.take(|event| match event {
+            Event::Press { button, at, clicks } if area.contains(*at) => Some((*button, *at, *clicks)),
+            _ => None,
+        }) {
+            self.memory.held = Some((id, button));
+            self.memory.is_focus_shown = false;
+            match button {
+                PointerButton::Left => response.pressed = Some((at, clicks)),
+                PointerButton::Right => response.menu_at = Some(at),
+                PointerButton::Middle => {}
+            }
+            response.is_double_clicked |= button == PointerButton::Left && clicks == 2;
+        }
+        if self.memory.held != Some((id, PointerButton::Left)) {
+            return;
+        }
+        if let Some(at) = self.input.take(|event| match event {
+            Event::Release { button, at } if *button == PointerButton::Left => Some(*at),
+            _ => None,
+        }) {
+            self.memory.held = None;
+            response.is_clicked |= area.contains(at);
+        }
+    }
+
+    /// Lets pointer and keyboard use a control.
+    pub fn control(&mut self, id: Id, rect: Rect) -> Response {
+        if !self.is_covered {
+            self.memory.stops.push(id);
+        }
+        let mut response = self.sense(id, rect);
+        if response.pressed.is_some() {
+            self.focus(id);
+            response.is_focused = true;
+        }
+        if response.is_focused {
+            let is_used = [Keysym::Return, Keysym::KP_Enter, Keysym::space]
+                .into_iter()
+                .any(|key| self.shortcut(Modifiers::NONE, key));
+            response.is_clicked |= is_used;
+        }
+        if response.is_clicked {
+            self.refresh();
+        }
+        response
+    }
+
+    /// Returns whether a shortcut was pressed, and keeps it from other controls.
+    pub fn shortcut(&mut self, modifiers: Modifiers, key: Keysym) -> bool {
+        if self.is_covered {
+            return false;
+        }
+        self.input
+            .take(|event| match event {
+                Event::Key(press) => press.is(modifiers, key).then_some(()),
+                _ => None,
+            })
+            .is_some()
+    }
+
+    /// Takes the next key or pasted text for a control that has the focus.
+    pub fn take_text_event(&mut self) -> Option<TextEvent> {
+        if self.is_covered {
+            return None;
+        }
+        self.input.take(|event| match event {
+            Event::Key(press) => Some(TextEvent::Key(press.clone())),
+            Event::Pasted(text) => Some(TextEvent::Pasted(text.clone())),
+            _ => None,
+        })
+    }
+
+    /// Takes the scrolling over an area.
+    pub fn take_scroll(&mut self, rect: Rect) -> Option<Point> {
+        self.pointer_in(rect)?;
+        let mut total: Option<Point> = None;
+        while let Some(step) = self.input.take(|event| match event {
+            Event::Scroll { x, y } => Some(Point::new(*x, *y)),
+            _ => None,
+        }) {
+            let before = total.unwrap_or_default();
+            total = Some(Point::new(before.x + step.x, before.y + step.y));
+        }
+        total
+    }
+
+    /// Takes a press anywhere, which closes a menu when no part of the menu used it.
+    pub fn take_press(&mut self) -> bool {
+        self.input
+            .take(|event| matches!(event, Event::Press { .. }).then_some(()))
+            .is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TextEvent {
+    Key(KeyPress),
+    Pasted(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::Size;
+
+    const AREA: Rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    const TOP: Rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+    const INSIDE_TOP: Point = Point::new(10.0, 10.0);
+    const BELOW_TOP: Point = Point::new(10.0, 50.0);
+
+    struct Bench {
+        text: TextEngine,
+        icons: IconLoader,
+        memory: Memory,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            Self {
+                text: TextEngine::new(),
+                icons: IconLoader::new(),
+                memory: Memory::default(),
+            }
+        }
+
+        fn draw<T>(&mut self, events: &[Event], draw: impl FnOnce(&mut Ui) -> T) -> T {
+            let mut canvas = Canvas::new(Size::new(AREA.width, AREA.height), 1.0);
+            let mut input = Input::new(Instant::now());
+            input.events = events.to_vec();
+            input.pointer = events.iter().rev().find_map(|event| match event {
+                Event::Press { at, .. } | Event::Release { at, .. } => Some(*at),
+                _ => None,
+            });
+            let tools = Tools {
+                text: &mut self.text,
+                icons: &mut self.icons,
+                memory: &mut self.memory,
+            };
+            let mut ui = Ui::new(&mut canvas, tools, &mut input, WindowState::default(), AREA);
+            let result = draw(&mut ui);
+            ui.finish();
+            result
+        }
+    }
+
+    fn press(at: Point) -> Event {
+        let button = PointerButton::Left;
+        Event::Press { button, at, clicks: 1 }
+    }
+
+    fn release(at: Point) -> Event {
+        let button = PointerButton::Left;
+        Event::Release { button, at }
+    }
+
+    fn key(key: Keysym) -> Event {
+        Event::Key(KeyPress {
+            key,
+            text: None,
+            modifiers: Modifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn a_click_needs_press_and_release_on_the_same_control() {
+        let mut bench = Bench::new();
+        let id = Id::new("button");
+        assert!(bench.draw(&[press(INSIDE_TOP)], |ui| ui.control(id, TOP)).is_held);
+        assert!(bench.draw(&[release(INSIDE_TOP)], |ui| ui.control(id, TOP)).is_clicked);
+        assert!(bench.draw(&[press(INSIDE_TOP)], |ui| ui.control(id, TOP)).is_held);
+        let missed = bench.draw(&[release(BELOW_TOP)], |ui| ui.control(id, TOP));
+        assert!(!missed.is_clicked && !missed.is_held);
+        assert!(!bench.draw(&[release(INSIDE_TOP)], |ui| ui.control(id, TOP)).is_clicked);
+        let fast = bench.draw(&[press(INSIDE_TOP), release(INSIDE_TOP)], |ui| ui.control(id, TOP));
+        assert!(fast.is_clicked && !fast.is_held);
+    }
+
+    #[test]
+    fn the_first_of_two_controls_gets_the_click() {
+        let mut bench = Bench::new();
+        let click = [press(INSIDE_TOP), release(INSIDE_TOP)];
+        let (first, second) = bench.draw(&click, |ui| {
+            (ui.control(Id::new("first"), TOP), ui.control(Id::new("second"), AREA))
+        });
+        assert!(first.is_clicked && first.is_hovered);
+        assert!(!second.is_clicked && !second.is_hovered);
+    }
+
+    #[test]
+    fn covered_and_cut_off_controls_do_not_react() {
+        let mut bench = Bench::new();
+        let click = [press(BELOW_TOP), release(BELOW_TOP)];
+        let covered = bench.draw(&click, |ui| ui.covered(true, |ui| ui.control(Id::new("a"), AREA)));
+        let cut_off = bench.draw(&click, |ui| ui.clipped(TOP, |ui| ui.control(Id::new("b"), AREA)));
+        assert_eq!((covered.is_clicked, covered.is_hovered), (false, false));
+        assert_eq!((cut_off.is_clicked, cut_off.is_hovered), (false, false));
+    }
+
+    #[test]
+    fn the_keyboard_reaches_and_uses_every_control() {
+        let mut bench = Bench::new();
+        let ids = ["one", "two"].map(Id::new);
+        let mut draw = |events: &[Event]| bench.draw(events, |ui| ids.map(|id| ui.control(id, TOP).is_clicked));
+        assert_eq!(draw(&[key(Keysym::Tab), key(Keysym::Tab)]), [false, false]);
+        assert_eq!(draw(&[key(Keysym::space)]), [false, true]);
+        assert_eq!(draw(&[key(Keysym::Tab)]), [false, false]);
+        assert_eq!(draw(&[key(Keysym::Return)]), [true, false]);
+    }
+}

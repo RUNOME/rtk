@@ -85,6 +85,30 @@ impl Rect {
         )
     }
 
+    /// Returns what two rectangles share, which can be empty.
+    pub fn intersection(&self, other: &Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let width = self.right().min(other.right()) - x;
+        let height = self.bottom().min(other.bottom()) - y;
+        Self::new(x, y, width.max(0.0), height.max(0.0))
+    }
+
+    /// Cuts a strip off the top and returns it with the rest.
+    pub fn split_top(&self, height: f32) -> (Self, Self) {
+        let height = height.min(self.height);
+        let strip = Self::new(self.x, self.y, self.width, height);
+        let rest = Self::new(self.x, self.y + height, self.width, self.height - height);
+        (strip, rest)
+    }
+
+    /// Cuts a strip off the left side and returns it with the rest.
+    pub fn split_left(&self, width: f32) -> (Self, Self) {
+        let width = width.min(self.width);
+        let strip = Self::new(self.x, self.y, width, self.height);
+        let rest = Self::new(self.x + width, self.y, self.width - width, self.height);
+        (strip, rest)
+    }
+
     pub fn translated(&self, x: f32, y: f32) -> Self {
         Self::new(self.x + x, self.y + y, self.width, self.height)
     }
@@ -115,6 +139,27 @@ mod tests {
         let rect = Rect::new(10.0, 10.0, 20.0, 20.0);
         assert!(rect.contains(Point::new(10.0, 10.0)));
         assert!(!rect.contains(Point::new(30.0, 20.0)));
+    }
+
+    #[test]
+    fn rectangles_that_do_not_touch_share_nothing() {
+        let left = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(
+            left.intersection(&Rect::new(5.0, 6.0, 10.0, 10.0)),
+            Rect::new(5.0, 6.0, 5.0, 4.0)
+        );
+        assert_eq!(
+            left.intersection(&Rect::new(20.0, 0.0, 5.0, 5.0)).size(),
+            Size::new(0.0, 5.0)
+        );
+    }
+
+    #[test]
+    fn a_strip_is_never_larger_than_the_rectangle() {
+        let (strip, rest) = Rect::new(0.0, 5.0, 10.0, 10.0).split_top(30.0);
+        assert_eq!((strip.height, rest.height), (10.0, 0.0));
+        let (strip, rest) = Rect::new(5.0, 0.0, 10.0, 10.0).split_left(4.0);
+        assert_eq!((strip.width, rest.x, rest.width), (4.0, 9.0, 6.0));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! A picture in memory that shapes, text and icons are drawn on.
 
 use resvg::tiny_skia::{
-    FillRule, FilterQuality, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Stroke,
+    self, FillRule, FilterQuality, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Stroke,
     Transform,
 };
 
@@ -11,11 +11,14 @@ use crate::{Color, Point, Rect, Size};
 const QUARTER_CIRCLE_CONTROL: f32 = 0.552_284_8;
 
 /// Positions are logical pixels, which the canvas turns into real ones.
+#[derive(Clone)]
 pub struct Canvas {
     pixmap: Pixmap,
     scale: f32,
     /// Turns positions into pixels so that the size given fills the last pixel too.
     fit: Transform,
+    /// The pixel of the whole picture that is the top left one here.
+    origin_px: (i32, i32),
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -64,7 +67,36 @@ impl Canvas {
         let pixmap = Pixmap::new(pixels(size.width), pixels(size.height)).expect("a canvas has a valid size");
         let ratio = |pixels: u32, length: f32| if length > 0.0 { pixels as f32 / length } else { scale };
         let fit = Transform::from_scale(ratio(pixmap.width(), size.width), ratio(pixmap.height(), size.height));
-        Self { pixmap, scale, fit }
+        Self {
+            pixmap,
+            scale,
+            fit,
+            origin_px: (0, 0),
+        }
+    }
+
+    /// Creates an empty canvas for one area of this one, which cuts off everything outside the area.
+    pub fn part(&self, area: Rect) -> Self {
+        let pixel = |length: f32| (length * self.scale).round() as i32;
+        let (left, top) = (pixel(area.x), pixel(area.y));
+        let length = |start: i32, end: f32| u32::try_from(pixel(end) - start).unwrap_or_default().max(1);
+        let pixmap = Pixmap::new(length(left, area.right()), length(top, area.bottom()));
+        let origin_px = (left + self.origin_px.0, top + self.origin_px.1);
+        Self {
+            pixmap: pixmap.expect("a canvas has a valid size"),
+            scale: self.scale,
+            fit: Transform::from_translate(-origin_px.0 as f32, -origin_px.1 as f32).pre_scale(self.scale, self.scale),
+            origin_px,
+        }
+    }
+
+    /// Lays a part over the area it was made for.
+    pub fn draw_part(&mut self, part: &Self) {
+        let left = part.origin_px.0 - self.origin_px.0;
+        let top = part.origin_px.1 - self.origin_px.1;
+        let paint = PixmapPaint::default();
+        self.pixmap
+            .draw_pixmap(left, top, part.pixmap.as_ref(), &paint, Transform::identity(), None);
     }
 
     pub fn scale(&self) -> f32 {
@@ -97,7 +129,11 @@ impl Canvas {
     }
 
     pub fn fill(&mut self, rect: Rect, color: Color) {
-        self.fill_rounded(rect, 0.0, color);
+        let Some(area) = tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.width, rect.height) else {
+            return;
+        };
+        let transform = self.transform();
+        self.pixmap.fill_rect(area, &paint(color), transform, None);
     }
 
     pub fn fill_circle(&mut self, center: Point, radius: f32, color: Color) {
@@ -173,8 +209,8 @@ impl Canvas {
             0.0,
             0.0,
             rect.height * self.fit.sy / picture.height() as f32,
-            rect.x * self.fit.sx,
-            rect.y * self.fit.sy,
+            rect.x * self.fit.sx + self.fit.tx,
+            rect.y * self.fit.sy + self.fit.ty,
         );
         let paint = PixmapPaint {
             quality: FilterQuality::Bilinear,
@@ -202,7 +238,8 @@ impl Canvas {
 
     /// Blends one real pixel, ignoring positions outside the canvas.
     pub(crate) fn blend_pixel(&mut self, x: i32, y: i32, color: Color) {
-        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+        let (left, top) = self.origin_px;
+        let (Ok(x), Ok(y)) = (u32::try_from(x - left), u32::try_from(y - top)) else {
             return;
         };
         if x >= self.pixmap.width() || y >= self.pixmap.height() {
@@ -257,6 +294,18 @@ mod tests {
         canvas.fill_half_circle(Rect::new(0.0, 0.0, 16.0, 16.0), Color::WHITE);
         assert_eq!(alpha_at(&canvas, 5, 8), u8::MAX);
         assert_eq!(alpha_at(&canvas, 10, 8), 0);
+    }
+
+    #[test]
+    fn a_part_keeps_positions_and_cuts_off_the_rest() {
+        let mut canvas = Canvas::new(Size::new(40.0, 40.0), 1.5);
+        let mut part = canvas.part(Rect::new(10.0, 10.0, 20.0, 20.0));
+        part.fill(Rect::new(0.0, 0.0, 20.0, 40.0), Color::WHITE);
+        part.blend_pixel(40, 40, Color::WHITE);
+        canvas.draw_part(&part);
+        let filled = |x, y| alpha_at(&canvas, x, y) == u8::MAX;
+        assert!(filled(15, 15) && filled(29, 44) && filled(40, 40));
+        assert!(!filled(14, 15) && !filled(15, 14) && !filled(30, 20) && !filled(20, 45));
     }
 
     #[test]

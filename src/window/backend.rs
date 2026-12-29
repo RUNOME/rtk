@@ -1,0 +1,817 @@
+//! Talks to the desktop on behalf of one window.
+
+use std::{
+    error::Error,
+    fmt,
+    num::NonZeroU32,
+    time::{Duration, Instant},
+};
+
+use smithay_client_toolkit::{
+    activation::{ActivationHandler, ActivationState, RequestData},
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
+    data_device_manager::{
+        DataDeviceManagerState, WritePipe,
+        data_device::DataDeviceHandler,
+        data_offer::{DataOfferHandler, DragOffer},
+        data_source::DataSourceHandler,
+    },
+    delegate_dispatch2, delegate_registry,
+    dispatch2::Dispatch2,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        calloop::{EventLoop, LoopHandle, channel, ping},
+        calloop_wayland_source::WaylandSource,
+        client::{
+            Connection, Proxy, QueueHandle,
+            globals::registry_queue_init,
+            protocol::{
+                wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_data_source::WlDataSource,
+                wl_keyboard::WlKeyboard, wl_output, wl_pointer::WlPointer, wl_seat::WlSeat, wl_shm,
+                wl_surface::WlSurface,
+            },
+        },
+        protocols::wp::{
+            fractional_scale::v1::client::{
+                wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+                wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+            },
+            viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+        },
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        keyboard::{self, KeyEvent, KeyboardHandler, RawModifiers},
+        pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
+    },
+    shell::{
+        WaylandSurface,
+        xdg::{
+            XdgShell, XdgSurface,
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+        },
+    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
+};
+use tracing::{error, warn};
+
+use super::{
+    App, Waker, WindowOptions,
+    clipboard::Clipboard,
+    frame::{Frame, edge_cursor},
+    input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
+    ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
+};
+use crate::{Canvas, IconLoader, Point, Rect, Size, TextEngine};
+
+/// How often a window is drawn again at once because a click changed it.
+const MAX_PASSES: usize = 3;
+const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_DISTANCE: f32 = 5.0;
+const PIXELS_PER_WHEEL_STEP: f32 = 60.0;
+const WHEEL_UNITS_PER_STEP: f32 = 120.0;
+const FRACTIONAL_SCALE_UNITS: f32 = 120.0;
+const BYTES_PER_PIXEL: i32 = 4;
+const START_TOKEN: &str = "XDG_ACTIVATION_TOKEN";
+
+#[derive(Debug)]
+pub struct WindowError {
+    problem: &'static str,
+    cause: Box<dyn Error + Send + Sync>,
+}
+
+impl fmt::Display for WindowError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.problem, self.cause)
+    }
+}
+
+impl Error for WindowError {}
+
+/// Explains a failure of the desktop connection.
+fn failed<E: Into<Box<dyn Error + Send + Sync>>>(problem: &'static str) -> impl FnOnce(E) -> WindowError {
+    move |cause| WindowError {
+        problem,
+        cause: cause.into(),
+    }
+}
+
+/// Marks objects whose events need no answer.
+struct Silent;
+
+impl<I: Proxy> Dispatch2<I, Backend> for Silent {
+    fn event(&self, _: &mut Backend, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<Backend>) {}
+}
+
+/// Marks the object that reports the scale of the window.
+struct ScaleReport;
+
+impl Dispatch2<WpFractionalScaleV1, Backend> for ScaleReport {
+    fn event(
+        &self,
+        backend: &mut Backend,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<Backend>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            backend.set_scale(scale as f32 / FRACTIONAL_SCALE_UNITS);
+        }
+    }
+}
+
+/// The last press, to tell double clicks from two single ones.
+struct LastPress {
+    button: u32,
+    at: Point,
+    time: Instant,
+    clicks: u32,
+}
+
+struct Pointer {
+    themed: ThemedPointer,
+    seat: WlSeat,
+    cursor: Option<CursorIcon>,
+}
+
+pub struct Backend {
+    app: Box<dyn App>,
+    text: TextEngine,
+    icons: IconLoader,
+    memory: Memory,
+    input: Input,
+
+    connection: Connection,
+    queue: QueueHandle<Self>,
+    loop_handle: LoopHandle<'static, Self>,
+    registry: RegistryState,
+    seats: SeatState,
+    outputs: OutputState,
+    compositor: CompositorState,
+    activation: Option<ActivationState>,
+    shm: Shm,
+    pool: SlotPool,
+    clipboard: Clipboard,
+    window: Window,
+    viewport: Option<WpViewport>,
+
+    keyboard: Option<WlKeyboard>,
+    pointer: Option<Pointer>,
+    last_press: Option<LastPress>,
+    /// Buttons held down now, during which the window hears of the pointer everywhere.
+    held_buttons: u32,
+    /// The number of the last key or button press, which some requests must name.
+    last_serial: u32,
+
+    title: String,
+    state: WindowState,
+    size: Size,
+    /// The size to return to after the window was maximized.
+    floating_size: Size,
+    scale: f32,
+    is_configured: bool,
+    is_waiting_for_frame: bool,
+    needs_drawing: bool,
+    redraw_at: Option<Instant>,
+    is_open: bool,
+}
+
+/// Shows a window until it is closed.
+pub fn run<A: App + 'static, E>(
+    options: WindowOptions,
+    start: impl FnOnce(Waker) -> Result<A, E>,
+) -> Result<(), WindowError>
+where
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    let connection = Connection::connect_to_env().map_err(failed("there is no Wayland desktop"))?;
+    let (globals, events) =
+        registry_queue_init::<Backend>(&connection).map_err(failed("the desktop did not answer"))?;
+    let queue = events.handle();
+    let mut event_loop: EventLoop<'static, Backend> =
+        EventLoop::try_new().map_err(failed("could not wait for events"))?;
+    let handle = event_loop.handle();
+    WaylandSource::new(connection.clone(), events)
+        .insert(handle.clone())
+        .map_err(|error| failed("could not follow the desktop")(error.error))?;
+
+    let compositor = CompositorState::bind(&globals, &queue).map_err(failed("the desktop has no surfaces"))?;
+    let shell = XdgShell::bind(&globals, &queue).map_err(failed("the desktop has no windows"))?;
+    let shm = Shm::bind(&globals, &queue).map_err(failed("the desktop takes no pictures"))?;
+    let data_devices =
+        DataDeviceManagerState::bind(&globals, &queue).map_err(failed("the desktop has no clipboard"))?;
+    let viewporter: Option<WpViewporter> = globals.bind(&queue, 1..=1, Silent).ok();
+    let scales: Option<WpFractionalScaleManagerV1> = globals.bind(&queue, 1..=1, Silent).ok();
+
+    let surface = compositor.create_surface(&queue);
+    let viewport = viewporter.map(|viewporter| viewporter.get_viewport(&surface, &queue, Silent));
+    // A scale between whole numbers needs a way to stretch the picture to the exact size.
+    if let Some(scales) = scales.filter(|_| viewport.is_some()) {
+        scales.get_fractional_scale(&surface, &queue, ScaleReport);
+    }
+    let window = shell.create_window(surface, WindowDecorations::RequestClient, &queue);
+    window.set_app_id(options.app_id);
+    window.set_min_size(Some((options.min_size.width as u32, options.min_size.height as u32)));
+    window.commit();
+
+    let (ping, wakes) = ping::make_ping().map_err(failed("could not wait for the program"))?;
+    handle
+        .insert_source(wakes, |(), (), backend| backend.needs_drawing = true)
+        .map_err(|error| failed("could not wait for the program")(error.error))?;
+    let (pasted, pastes) = channel::channel();
+    handle
+        .insert_source(pastes, |event, (), backend| {
+            if let channel::Event::Msg(text) = event {
+                backend.push(Event::Pasted(text));
+            }
+        })
+        .map_err(|error| failed("could not wait for the clipboard")(error.error))?;
+
+    let app = start(Waker(ping)).map_err(failed("the program could not start"))?;
+    let first_bytes = (options.size.width * options.size.height) as usize * BYTES_PER_PIXEL as usize;
+    let pool = SlotPool::new(first_bytes, &shm).map_err(failed("there is no memory for the window"))?;
+    let mut backend = Backend {
+        app: Box::new(app),
+        text: TextEngine::new(),
+        icons: IconLoader::new(),
+        memory: Memory::default(),
+        input: Input::new(Instant::now()),
+        connection,
+        queue: queue.clone(),
+        loop_handle: handle,
+        registry: RegistryState::new(&globals),
+        seats: SeatState::new(&globals, &queue),
+        outputs: OutputState::new(&globals, &queue),
+        compositor,
+        activation: ActivationState::bind(&globals, &queue).ok(),
+        shm,
+        pool,
+        clipboard: Clipboard::new(data_devices, pasted),
+        window,
+        viewport,
+        keyboard: None,
+        pointer: None,
+        last_press: None,
+        held_buttons: 0,
+        last_serial: 0,
+        title: String::new(),
+        state: WindowState::default(),
+        size: options.size,
+        floating_size: options.size,
+        scale: 1.0,
+        is_configured: false,
+        is_waiting_for_frame: false,
+        needs_drawing: true,
+        redraw_at: None,
+        is_open: true,
+    };
+    backend.use_start_token();
+    while backend.is_open {
+        let timeout = backend
+            .redraw_at
+            .map(|time| time.saturating_duration_since(Instant::now()));
+        event_loop
+            .dispatch(timeout, &mut backend)
+            .map_err(failed("the desktop is gone"))?;
+        backend.is_open &= backend.app.is_running();
+        if backend.redraw_at.is_some_and(|time| time <= Instant::now()) {
+            backend.redraw_at = None;
+            backend.needs_drawing = true;
+        }
+        backend.draw_if_needed();
+    }
+    Ok(())
+}
+
+fn button_from_code(code: u32) -> Option<PointerButton> {
+    /// Codes of the Linux input system.
+    const LEFT: u32 = 0x110;
+    const RIGHT: u32 = 0x111;
+    const MIDDLE: u32 = 0x112;
+    match code {
+        LEFT => Some(PointerButton::Left),
+        RIGHT => Some(PointerButton::Right),
+        MIDDLE => Some(PointerButton::Middle),
+        _ => None,
+    }
+}
+
+/// Returns how far an axis moved, from whole wheel steps or from a touchpad.
+fn scroll_length(axis: &AxisScroll) -> f32 {
+    if axis.value120 != 0 {
+        return axis.value120 as f32 / WHEEL_UNITS_PER_STEP * PIXELS_PER_WHEEL_STEP;
+    }
+    if axis.discrete != 0 {
+        return axis.discrete as f32 * PIXELS_PER_WHEEL_STEP;
+    }
+    axis.absolute as f32
+}
+
+impl Backend {
+    /// Gets the focus when the program was started by a click.
+    fn use_start_token(&self) {
+        if let (Some(activation), Ok(token)) = (&self.activation, std::env::var(START_TOKEN)) {
+            activation.activate::<Self>(self.window.wl_surface(), token);
+        }
+    }
+
+    fn window_frame(&self) -> Frame {
+        Frame::new(self.size, self.state.is_floating())
+    }
+
+    fn push(&mut self, event: Event) {
+        self.input.events.push(event);
+        self.needs_drawing = true;
+    }
+
+    fn set_scale(&mut self, scale: f32) {
+        if self.scale != scale {
+            self.scale = scale;
+            self.needs_drawing = true;
+        }
+    }
+
+    fn draw_if_needed(&mut self) {
+        if !self.needs_drawing || !self.is_configured || self.is_waiting_for_frame || !self.is_open {
+            return;
+        }
+        self.needs_drawing = false;
+        let canvas = self.draw_content();
+        if let Err(error) = self.present(&canvas) {
+            error!(%error, "Could not show the window");
+        }
+    }
+
+    /// Lets the program draw until the picture shows everything that changed.
+    fn draw_content(&mut self) -> Canvas {
+        self.input.now = Instant::now();
+        let area = Rect::from_size(self.size);
+        for pass in 1.. {
+            let mut canvas = Canvas::new(self.size, self.scale);
+            canvas.fill(area, self.app.background());
+            let tools = Tools {
+                text: &mut self.text,
+                icons: &mut self.icons,
+                memory: &mut self.memory,
+            };
+            let mut ui = Ui::new(&mut canvas, tools, &mut self.input, self.state, area);
+            self.app.show(&mut ui);
+            let outcome = ui.finish();
+            self.input.events.clear();
+            let is_outdated = outcome.is_outdated;
+            self.follow(outcome);
+            if !is_outdated || pass == MAX_PASSES {
+                return canvas;
+            }
+        }
+        unreachable!("the loop only ends by returning")
+    }
+
+    /// Does what the program asked for.
+    fn follow(&mut self, outcome: Outcome) {
+        self.redraw_at = outcome.redraw_after.map(|time| self.input.now + time);
+        let is_inside = self.input.pointer.is_some();
+        if is_inside {
+            self.show_cursor(outcome.cursor);
+        }
+        for request in outcome.requests {
+            self.do_request(request);
+        }
+    }
+
+    fn do_request(&mut self, request: Request) {
+        let seat = self.pointer.as_ref().map(|pointer| pointer.seat.clone());
+        match request {
+            Request::Move => {
+                if let Some(seat) = seat {
+                    self.window.move_(&seat, self.last_serial);
+                }
+            }
+            Request::ShowMenu(at) => {
+                if let Some(seat) = seat {
+                    let position = (at.x as i32, at.y as i32);
+                    self.window.show_window_menu(&seat, self.last_serial, position);
+                }
+            }
+            Request::Minimize => self.window.set_minimized(),
+            Request::ToggleMaximize if self.state.is_maximized => self.window.unset_maximized(),
+            Request::ToggleMaximize => self.window.set_maximized(),
+            Request::ToggleFullscreen if self.state.is_fullscreen => self.window.unset_fullscreen(),
+            Request::ToggleFullscreen => self.window.set_fullscreen(None),
+            Request::Close => self.close(),
+            Request::Copy(text) => self.clipboard.copy(text, self.last_serial, &self.queue),
+            Request::Paste => self.clipboard.paste(),
+        }
+    }
+
+    fn close(&mut self) {
+        self.is_open = !self.app.may_close();
+        self.needs_drawing = true;
+    }
+
+    fn show_cursor(&mut self, cursor: CursorIcon) {
+        let Some(pointer) = self.pointer.as_mut().filter(|pointer| pointer.cursor != Some(cursor)) else {
+            return;
+        };
+        pointer.cursor = Some(cursor);
+        if let Err(error) = pointer.themed.set_cursor(&self.connection, cursor) {
+            warn!(%error, "Could not change the pointer");
+        }
+    }
+
+    /// Hands the finished picture to the desktop.
+    fn present(&mut self, content: &Canvas) -> Result<(), Box<dyn Error>> {
+        let frame = self.window_frame();
+        let mut rounded;
+        let content = if frame.corner_radius() > 0.0 {
+            rounded = content.clone();
+            rounded.clip_corners(frame.corner_radius());
+            &rounded
+        } else {
+            content
+        };
+        let margin = frame.margin();
+        let margin_px = (margin as f32 * self.scale).round() as i32;
+        let width_px = content.width_px() as i32 + margin_px * 2;
+        let height_px = content.height_px() as i32 + margin_px * 2;
+        let row_bytes = width_px * BYTES_PER_PIXEL;
+        let (buffer, pixels) = self
+            .pool
+            .create_buffer(width_px, height_px, row_bytes, wl_shm::Format::Argb8888)?;
+        frame.compose(content, pixels);
+
+        let title = self.app.title();
+        if title != self.title {
+            self.window.set_title(title.clone());
+            self.title = title;
+        }
+        let surface = self.window.wl_surface();
+        let outer = frame.outer_size();
+        match &self.viewport {
+            Some(viewport) => viewport.set_destination(outer.width as i32, outer.height as i32),
+            None => surface.set_buffer_scale(self.scale as i32),
+        }
+        let (width, height) = (self.size.width as u32, self.size.height as u32);
+        self.window.set_window_geometry(margin, margin, width, height);
+        let grab = frame.grab_area().translated(margin as f32, margin as f32);
+        let region = Region::new(&self.compositor)?;
+        region.add(grab.x as i32, grab.y as i32, grab.width as i32, grab.height as i32);
+        surface.set_input_region(Some(region.wl_region()));
+        surface.damage_buffer(0, 0, width_px, height_px);
+        surface.frame(&self.queue, FrameCallbackData(surface.clone()));
+        self.is_waiting_for_frame = true;
+        buffer.attach_to(surface)?;
+        self.window.commit();
+        Ok(())
+    }
+
+    fn press(&mut self, code: u32, at: Point) {
+        let now = Instant::now();
+        let clicks = match &self.last_press {
+            Some(last)
+                if last.button == code
+                    && now - last.time < DOUBLE_CLICK_TIME
+                    && (last.at.x - at.x).hypot(last.at.y - at.y) < DOUBLE_CLICK_DISTANCE =>
+            {
+                last.clicks + 1
+            }
+            _ => 1,
+        };
+        self.last_press = Some(LastPress {
+            button: code,
+            at,
+            time: now,
+            clicks,
+        });
+        if let Some(button) = button_from_code(code) {
+            self.push(Event::Press { button, at, clicks });
+        }
+    }
+
+    fn follow_pointer(&mut self, event: &PointerEvent) {
+        let frame = self.window_frame();
+        let at = frame.content_point(event.position);
+        let edge = frame.edge_at(at).filter(|_| self.held_buttons == 0);
+        match event.kind {
+            PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                if let PointerEventKind::Enter { .. } = event.kind
+                    && let Some(pointer) = &mut self.pointer
+                {
+                    pointer.cursor = None;
+                }
+                self.input.pointer = edge.is_none().then_some(at);
+                self.needs_drawing = true;
+                if let Some(edge) = edge {
+                    self.show_cursor(edge_cursor(edge));
+                }
+            }
+            PointerEventKind::Leave { .. } => {
+                self.held_buttons = 0;
+                self.input.pointer = None;
+                self.needs_drawing = true;
+            }
+            PointerEventKind::Press { button, serial, .. } => {
+                self.last_serial = serial;
+                let seat = self.pointer.as_ref().map(|pointer| pointer.seat.clone());
+                match (edge, seat) {
+                    (Some(edge), Some(seat)) if button_from_code(button) == Some(PointerButton::Left) => {
+                        self.window.resize(&seat, serial, edge);
+                    }
+                    (Some(_), _) => {}
+                    (None, _) => {
+                        self.held_buttons += 1;
+                        self.press(button, at);
+                    }
+                }
+            }
+            PointerEventKind::Release { button, .. } => {
+                self.held_buttons = self.held_buttons.saturating_sub(1);
+                if let Some(button) = button_from_code(button) {
+                    self.push(Event::Release { button, at });
+                }
+            }
+            PointerEventKind::Axis {
+                horizontal, vertical, ..
+            } => {
+                let (x, y) = (scroll_length(&horizontal), scroll_length(&vertical));
+                if x != 0.0 || y != 0.0 {
+                    self.push(Event::Scroll { x, y });
+                }
+            }
+        }
+    }
+
+    fn press_key(&mut self, event: KeyEvent) {
+        self.push(Event::Key(KeyPress {
+            key: event.keysym,
+            text: event.utf8,
+            modifiers: self.input.modifiers,
+        }));
+    }
+}
+
+impl WindowHandler for Backend {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.close();
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
+        configure: WindowConfigure,
+        _serial: u32,
+    ) {
+        self.state = WindowState {
+            is_active: configure.is_activated(),
+            is_maximized: configure.is_maximized(),
+            is_fullscreen: configure.is_fullscreen(),
+            is_tiled: configure.is_tiled(),
+        };
+        let (max_width, max_height) = configure.suggested_bounds.unwrap_or((u32::MAX, u32::MAX));
+        let length = |given: Option<NonZeroU32>, own: f32, max: u32| {
+            given.map_or(own.min(max as f32), |length| length.get() as f32)
+        };
+        let (width, height) = configure.new_size;
+        self.size = Size::new(
+            length(width, self.floating_size.width, max_width),
+            length(height, self.floating_size.height, max_height),
+        );
+        if self.state.is_floating() {
+            self.floating_size = self.size;
+        }
+        self.is_configured = true;
+        // The new size must be shown even if the last picture is not on the screen yet.
+        self.is_waiting_for_frame = false;
+        self.needs_drawing = true;
+    }
+}
+
+impl CompositorHandler for Backend {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, scale: i32) {
+        if self.viewport.is_none() {
+            self.set_scale(scale as f32);
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _time: u32) {
+        self.is_waiting_for_frame = false;
+    }
+
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: &wl_output::WlOutput) {}
+
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl SeatHandler for Backend {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+
+    fn new_capability(&mut self, _: &Connection, queue: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
+        if !self.clipboard.has_device() {
+            let device = self.clipboard.manager().get_data_device(queue, &seat);
+            self.clipboard.set_device(Some(device));
+        }
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            let on_repeat = Box::new(|backend: &mut Self, _: &WlKeyboard, event| backend.press_key(event));
+            let handle = self.loop_handle.clone();
+            match self
+                .seats
+                .get_keyboard_with_repeat(queue, &seat, None, handle, on_repeat)
+            {
+                Ok(keyboard) => self.keyboard = Some(keyboard),
+                Err(error) => error!(%error, "The keyboard does not work"),
+            }
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            let surface = self.compositor.create_surface(queue);
+            let theme = ThemeSpec::System;
+            match self
+                .seats
+                .get_pointer_with_theme::<_, ()>(queue, &seat, self.shm.wl_shm(), surface, theme)
+            {
+                Ok(themed) => {
+                    self.pointer = Some(Pointer {
+                        themed,
+                        seat,
+                        cursor: None,
+                    });
+                }
+                Err(error) => error!(%error, "The pointer does not work"),
+            }
+        }
+    }
+
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat, capability: Capability) {
+        match capability {
+            Capability::Keyboard => {
+                if let Some(keyboard) = self.keyboard.take() {
+                    keyboard.release();
+                }
+            }
+            Capability::Pointer => self.pointer = None,
+            _ => {}
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {
+        self.clipboard.set_device(None);
+    }
+}
+
+impl KeyboardHandler for Backend {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: &WlSurface,
+        serial: u32,
+        _raw: &[u32],
+        _held: &[Keysym],
+    ) {
+        self.last_serial = serial;
+        self.input.has_focus = true;
+        self.needs_drawing = true;
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: &WlSurface, _serial: u32) {
+        self.input.has_focus = false;
+        self.input.modifiers = Modifiers::NONE;
+        self.needs_drawing = true;
+    }
+
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, serial: u32, event: KeyEvent) {
+        self.last_serial = serial;
+        self.press_key(event);
+    }
+
+    /// Repeated keys come through the function given when the keyboard was opened.
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _serial: u32, event: KeyEvent) {
+        self.press_key(event);
+    }
+
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _serial: u32, _event: KeyEvent) {}
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _serial: u32,
+        modifiers: keyboard::Modifiers,
+        _raw: RawModifiers,
+        _layout: u32,
+    ) {
+        self.input.modifiers = Modifiers {
+            is_ctrl: modifiers.ctrl,
+            is_alt: modifiers.alt,
+            is_shift: modifiers.shift,
+            is_super: modifiers.logo,
+        };
+    }
+}
+
+impl PointerHandler for Backend {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlPointer, events: &[PointerEvent]) {
+        for event in events {
+            if &event.surface == self.window.wl_surface() {
+                self.follow_pointer(event);
+            }
+        }
+    }
+}
+
+impl DataDeviceHandler for Backend {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _x: f64, _y: f64, _: &WlSurface) {}
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _x: f64, _y: f64) {}
+
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+}
+
+impl DataOfferHandler for Backend {
+    fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
+
+    fn selected_action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
+}
+
+impl DataSourceHandler for Backend {
+    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
+
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlDataSource,
+        _kind: String,
+        pipe: WritePipe,
+    ) {
+        self.clipboard.send(pipe);
+    }
+
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        self.clipboard.forget(source);
+    }
+
+    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+
+    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+}
+
+impl ActivationHandler for Backend {
+    type RequestUdata = ();
+
+    fn new_token(&mut self, _token: String, _data: &RequestData<()>) {}
+}
+
+impl OutputHandler for Backend {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ShmHandler for Backend {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for Backend {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(Backend);
+delegate_dispatch2!(Backend);
