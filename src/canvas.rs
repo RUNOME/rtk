@@ -209,7 +209,7 @@ impl Canvas {
             return;
         }
         let index = (y * self.pixmap.width() + x) as usize;
-        let over = resvg::tiny_skia::ColorU8::from_rgba(color.red, color.green, color.blue, color.alpha).premultiply();
+        let over = color.premultiplied();
         let pixel = &mut self.pixmap.pixels_mut()[index];
         if let Some(mixed) = blend(over, *pixel) {
             *pixel = mixed;

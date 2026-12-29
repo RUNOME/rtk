@@ -100,7 +100,7 @@ pub fn load_bitmap(path: &Path) -> Option<Pixmap> {
     let size = IntSize::from_wh(picture.width(), picture.height())?;
     let mut data = picture.into_raw();
     for pixel in data.as_chunks_mut::<4>().0 {
-        let color = resvg::tiny_skia::ColorU8::from_rgba(pixel[0], pixel[1], pixel[2], pixel[3]).premultiply();
+        let color = Color::from_channels(pixel[0], pixel[1], pixel[2], pixel[3]).premultiplied();
         *pixel = [color.red(), color.green(), color.blue(), color.alpha()];
     }
     Pixmap::from_vec(data, size)
@@ -110,7 +110,7 @@ pub fn load_bitmap(path: &Path) -> Option<Pixmap> {
 fn recolor(picture: &mut Pixmap, color: Color) {
     for pixel in picture.pixels_mut() {
         let alpha = (u16::from(pixel.alpha()) * u16::from(color.alpha) / u16::from(u8::MAX)) as u8;
-        *pixel = resvg::tiny_skia::ColorU8::from_rgba(color.red, color.green, color.blue, alpha).premultiply();
+        *pixel = Color { alpha, ..color }.premultiplied();
     }
 }
 

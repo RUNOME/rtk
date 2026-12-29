@@ -1,5 +1,7 @@
 //! Colors with straight alpha.
 
+use resvg::tiny_skia::{ColorU8, PremultipliedColorU8};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Color {
     pub red: u8,
@@ -27,6 +29,20 @@ impl Color {
             blue,
             alpha: u8::MAX,
         }
+    }
+
+    pub const fn from_channels(red: u8, green: u8, blue: u8, alpha: u8) -> Self {
+        Self {
+            red,
+            green,
+            blue,
+            alpha,
+        }
+    }
+
+    /// Returns the color the way pictures store it.
+    pub fn premultiplied(self) -> PremultipliedColorU8 {
+        ColorU8::from_rgba(self.red, self.green, self.blue, self.alpha).premultiply()
     }
 
     /// Returns the color with an opacity from 0 to 1.
