@@ -11,6 +11,10 @@ use std::{
 use crate::{icons::data_folders, uri::file_uri};
 
 pub(crate) const DESKTOP_NAMES: &[&str] = &["RNOME", "GNOME"];
+/// An input method that is known to work here, although its entry does not say so.
+const FCITX: &str = "fcitx5-wayland-launcher";
+/// Says that an input method uses version 2 of the protocol, unlike the ones made only for KDE.
+const INPUT_METHOD_KEY: &str = "X-RNOME-InputMethod";
 const FALLBACK_ICON: &str = "application-x-executable";
 const FILE_PLACEHOLDERS: [&str; 4] = ["%f", "%F", "%u", "%U"];
 /// Terminals to run text programs in, with the option that comes before the command.
@@ -35,6 +39,8 @@ pub struct App {
     pub file_types: Vec<String>,
     /// Whether it only works for files and stays out of lists of applications.
     is_hidden: bool,
+    /// Whether it helps to type other languages and works with this desktop.
+    pub is_input_method: bool,
     /// Other words to find the application by.
     keywords: String,
     /// The name its windows report when it differs from the file name.
@@ -189,6 +195,7 @@ fn parse_entry(id: &str, text: &str, languages: &[String]) -> Option<App> {
         command,
         file_types: list(plain("MimeType")),
         is_hidden,
+        is_input_method: id == FCITX || is_true(INPUT_METHOD_KEY),
         keywords: keywords.join(" ").to_lowercase(),
         window_class: plain("StartupWMClass").map(str::to_owned),
     })
@@ -357,6 +364,17 @@ mod tests {
             keywords: keywords.to_owned(),
             ..App::default()
         }
+    }
+
+    #[test]
+    fn only_input_methods_that_work_here_are_offered() {
+        let is_offered = |id: &str, line: &str| {
+            let text = format!("[Desktop Entry]\nType=Application\nName=Input\nExec=input\n{line}\n");
+            parse_entry(id, &text, &[]).is_some_and(|app| app.is_input_method)
+        };
+        assert!(is_offered(FCITX, ""));
+        assert!(is_offered("other", "X-RNOME-InputMethod=true"));
+        assert!(!is_offered("other", "X-KDE-Wayland-VirtualKeyboard=true"));
     }
 
     #[test]
