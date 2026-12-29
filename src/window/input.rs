@@ -4,7 +4,10 @@ use std::time::Instant;
 
 pub use smithay_client_toolkit::seat::keyboard::Keysym;
 
-use super::copied::CopiedFiles;
+use super::{
+    copied::{Copied, CopiedFiles},
+    dragging::Hanging,
+};
 use crate::Point;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,6 +95,11 @@ pub enum Event {
     Key(KeyPress),
     Pasted(String),
     PastedFiles(CopiedFiles),
+    /// The user let go of something that was dragged here.
+    Dropped {
+        at: Point,
+        content: Copied,
+    },
 }
 
 /// Everything the user did since the last drawing.
@@ -99,6 +107,7 @@ pub enum Event {
 pub struct Input {
     /// Nothing while the pointer is outside the window.
     pub pointer: Option<Point>,
+    pub hanging: Option<Hanging>,
     pub modifiers: Modifiers,
     pub has_focus: bool,
     pub now: Instant,
@@ -110,6 +119,7 @@ impl Input {
     pub fn new(now: Instant) -> Self {
         Self {
             pointer: None,
+            hanging: None,
             modifiers: Modifiers::default(),
             has_focus: false,
             now,

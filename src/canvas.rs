@@ -13,7 +13,7 @@ const BYTES_PER_PIXEL: usize = 4;
 const QUARTER_CIRCLE_CONTROL: f32 = 0.552_284_8;
 
 /// Positions are logical pixels, which the canvas turns into real ones.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Canvas {
     pixmap: Pixmap,
     scale: f32,

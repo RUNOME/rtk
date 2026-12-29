@@ -8,7 +8,8 @@ use std::{
 pub use smithay_client_toolkit::seat::pointer::CursorIcon;
 
 use super::{
-    copied::CopiedFiles,
+    copied::{Copied, CopiedFiles},
+    dragging::{Dragged, DropKind},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
 };
 use crate::{Canvas, IconLoader, Point, Rect, TextEngine};
@@ -46,6 +47,8 @@ pub enum Request {
     CopyFiles(CopiedFiles),
     /// The files arrive later as an event.
     PasteFiles,
+    /// The pointer takes something along until the button is released.
+    Drag(Dragged),
 }
 
 /// How the desktop shows the window.
@@ -68,11 +71,20 @@ impl WindowState {
 #[derive(Debug, Default)]
 pub struct Memory {
     held: Option<(Id, PointerButton)>,
+    /// Where the held button went down.
+    held_at: Point,
     focused: Option<Id>,
     /// Whether the focus is marked, which it is once the keyboard moved it.
     is_focus_shown: bool,
     /// The controls the Tab key visits, in order.
     stops: Vec<Id>,
+}
+
+impl Memory {
+    /// Forgets the held button, whose release the window does not hear of.
+    pub(super) fn let_go(&mut self) {
+        self.held = None;
+    }
 }
 
 /// What a program wants after one drawing.
@@ -83,6 +95,8 @@ pub struct Outcome {
     pub redraw_after: Option<Duration>,
     /// Whether something changed that this drawing does not show yet.
     pub is_outdated: bool,
+    /// What the part of the window under the dragged thing can take.
+    pub accepted: Option<DropKind>,
 }
 
 /// What the pointer does with one control.
@@ -101,7 +115,17 @@ pub struct Response {
     pub is_released: bool,
     /// Where the left button went down, with the number of clicks in a row.
     pub pressed: Option<(Point, u32)>,
+    /// Whether the pointer moved away with the left button held down.
+    pub is_dragged: bool,
     pub is_focused: bool,
+}
+
+/// What happens to a part of a window that takes dragged things.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DropResponse {
+    /// Whether something that fits hangs over it.
+    pub is_over: bool,
+    pub dropped: Option<Copied>,
 }
 
 /// One drawing of a window.
@@ -259,7 +283,38 @@ impl<'a> Ui<'a> {
             self.follow_buttons(id, rect, &mut response);
         }
         response.is_held = self.memory.held == Some((id, PointerButton::Left));
+        response.is_dragged = response.is_held && self.is_pointer_away();
         response.is_focused = self.has_focus(id);
+        response
+    }
+
+    /// Returns whether the pointer is too far from where the button went down for a click.
+    fn is_pointer_away(&self) -> bool {
+        const DRAG_DISTANCE: f32 = 8.0;
+        let start = self.memory.held_at;
+        let pointer = self.input.pointer;
+        pointer.is_some_and(|at| (at.x - start.x).hypot(at.y - start.y) > DRAG_DISTANCE)
+    }
+
+    /// Lets the user drop things on an area, where the first of several areas gets them.
+    pub fn drop_area(&mut self, rect: Rect, kinds: &[DropKind]) -> DropResponse {
+        let mut response = DropResponse::default();
+        if self.is_covered {
+            return response;
+        }
+        let area = rect.intersection(&self.visible);
+        if let Some(hanging) = self.input.hanging.filter(|hanging| area.contains(hanging.at))
+            && self.outcome.accepted.is_none()
+        {
+            self.outcome.accepted = kinds.iter().copied().find(|kind| hanging.has(*kind));
+            response.is_over = self.outcome.accepted.is_some();
+        }
+        response.dropped = self.input.take(|event| match event {
+            Event::Dropped { at, content } if area.contains(*at) && kinds.iter().any(|kind| kind.fits(content)) => {
+                Some(content.clone())
+            }
+            _ => None,
+        });
         response
     }
 
@@ -270,6 +325,7 @@ impl<'a> Ui<'a> {
             _ => None,
         }) {
             self.memory.held = Some((id, button));
+            self.memory.held_at = at;
             self.memory.is_focus_shown = false;
             match button {
                 PointerButton::Left => response.pressed = Some((at, clicks)),
@@ -464,6 +520,26 @@ mod tests {
         let cut_off = bench.draw(&click, |ui| ui.clipped(TOP, |ui| ui.control(Id::new("b"), AREA)));
         assert_eq!((covered.is_clicked, covered.is_hovered), (false, false));
         assert_eq!((cut_off.is_clicked, cut_off.is_hovered), (false, false));
+    }
+
+    #[test]
+    fn a_drop_goes_to_the_first_area_that_takes_it() {
+        let mut bench = Bench::new();
+        let drop = |at: Point| Event::Dropped {
+            at,
+            content: Copied::Text("text".to_owned()),
+        };
+        let mut areas = |at: Point| {
+            bench.draw(&[drop(at)], |ui| {
+                let files = ui.drop_area(TOP, &[DropKind::Files]).dropped;
+                let top = ui.drop_area(TOP, &[DropKind::Text]).dropped;
+                let covered = ui.covered(true, |ui| ui.drop_area(AREA, &[DropKind::Text]).dropped);
+                let whole = ui.drop_area(AREA, &[DropKind::Text]).dropped;
+                [files, top, covered, whole].map(|dropped| dropped.is_some())
+            })
+        };
+        assert_eq!(areas(INSIDE_TOP), [false, true, false, false]);
+        assert_eq!(areas(BELOW_TOP), [false, false, false, true]);
     }
 
     #[test]

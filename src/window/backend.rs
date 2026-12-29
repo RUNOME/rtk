@@ -66,8 +66,9 @@ use tracing::{error, warn};
 
 use super::{
     App, Waker, WindowOptions,
-    clipboard::Clipboard,
+    clipboard::{Arrival, Clipboard},
     copied::{Copied, FILE_TYPES, TEXT_TYPES},
+    dragging::{DragPicture, Dragged},
     frame::{Frame, ShadowCache, edge_cursor},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
     ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
@@ -167,6 +168,7 @@ pub struct Backend {
     /// The last picture the desktop got.
     shown: Option<(Frame, Canvas)>,
     window: Window,
+    viewporter: Option<WpViewporter>,
     viewport: Option<WpViewport>,
 
     keyboard: Option<WlKeyboard>,
@@ -176,6 +178,8 @@ pub struct Backend {
     held_buttons: u32,
     /// The number of the last key or button press, which some requests must name.
     last_serial: u32,
+    /// The number of the last button press, which moving and dragging must name.
+    press_serial: u32,
 
     title: String,
     state: WindowState,
@@ -219,7 +223,9 @@ where
     let scales: Option<WpFractionalScaleManagerV1> = globals.bind(&queue, 1..=1, Silent).ok();
 
     let surface = compositor.create_surface(&queue);
-    let viewport = viewporter.map(|viewporter| viewporter.get_viewport(&surface, &queue, Silent));
+    let viewport = viewporter
+        .as_ref()
+        .map(|viewporter| viewporter.get_viewport(&surface, &queue, Silent));
     // A scale between whole numbers needs a way to stretch the picture to the exact size.
     if let Some(scales) = scales.filter(|_| viewport.is_some()) {
         scales.get_fractional_scale(&surface, &queue, ScaleReport);
@@ -233,11 +239,11 @@ where
     handle
         .insert_source(wakes, |(), (), backend| backend.needs_drawing = true)
         .map_err(|error| failed("could not wait for the program")(error.error))?;
-    let (pasted, pastes) = channel::channel();
+    let (arrivals, arrived) = channel::channel();
     handle
-        .insert_source(pastes, |event, (), backend| {
-            if let channel::Event::Msg(pasted) = event {
-                backend.push(pasted);
+        .insert_source(arrived, |event, (), backend| {
+            if let channel::Event::Msg(arrival) = event {
+                backend.take_arrival(arrival);
             }
         })
         .map_err(|error| failed("could not wait for the clipboard")(error.error))?;
@@ -261,16 +267,18 @@ where
         activation: ActivationState::bind(&globals, &queue).ok(),
         shm,
         pool,
-        clipboard: Clipboard::new(data_devices, marked, pasted),
+        clipboard: Clipboard::new(data_devices, marked, arrivals),
         shadow: ShadowCache::default(),
         shown: None,
         window,
+        viewporter,
         viewport,
         keyboard: None,
         pointer: None,
         last_press: None,
         held_buttons: 0,
         last_serial: 0,
+        press_serial: 0,
         title: String::new(),
         state: WindowState::default(),
         size: options.size,
@@ -341,6 +349,15 @@ impl Backend {
         self.needs_drawing = true;
     }
 
+    fn take_arrival(&mut self, arrival: Arrival) {
+        if arrival.ends_drop {
+            self.clipboard.finish_drop();
+        }
+        if let Some(event) = arrival.event {
+            self.push(event);
+        }
+    }
+
     fn set_scale(&mut self, scale: f32) {
         if self.scale != scale {
             self.scale = scale;
@@ -391,6 +408,9 @@ impl Backend {
         if is_inside {
             self.show_cursor(outcome.cursor);
         }
+        if self.input.hanging.is_some() {
+            self.clipboard.answer_hanging(outcome.accepted);
+        }
         for request in outcome.requests {
             self.do_request(request);
         }
@@ -401,13 +421,13 @@ impl Backend {
         match request {
             Request::Move => {
                 if let Some(seat) = seat {
-                    self.window.move_(&seat, self.last_serial);
+                    self.window.move_(&seat, self.press_serial);
                 }
             }
             Request::ShowMenu(at) => {
                 if let Some(seat) = seat {
                     let position = (at.x as i32, at.y as i32);
-                    self.window.show_window_menu(&seat, self.last_serial, position);
+                    self.window.show_window_menu(&seat, self.press_serial, position);
                 }
             }
             Request::Minimize => self.window.set_minimized(),
@@ -422,7 +442,27 @@ impl Backend {
             Request::OfferMarked(text) => self.clipboard.mark(text, self.last_serial, &self.queue),
             Request::PasteMarked => self.clipboard.paste_marked(),
             Request::PasteFiles => self.clipboard.paste(&FILE_TYPES),
+            Request::Drag(dragged) => self.start_drag(dragged),
         }
+    }
+
+    fn start_drag(&mut self, dragged: Dragged) {
+        self.memory.let_go();
+        self.held_buttons = 0;
+        let surface = self.compositor.create_surface(&self.queue);
+        let viewporter = self.viewporter.as_ref();
+        let viewport = viewporter.map(|viewporter| viewporter.get_viewport(&surface, &self.queue, Silent));
+        let picture = DragPicture { surface, viewport };
+        let from = self.window.wl_surface();
+        self.clipboard
+            .drag(dragged, from, picture, &mut self.pool, self.press_serial, &self.queue);
+    }
+
+    /// Notes where a dragged thing hangs over the window.
+    fn follow_hanging(&mut self, x: f64, y: f64) {
+        let at = self.window_frame().content_point((x, y));
+        self.input.hanging = self.clipboard.hanging(at);
+        self.needs_drawing = true;
     }
 
     fn close(&mut self) {
@@ -541,6 +581,7 @@ impl Backend {
             }
             PointerEventKind::Press { button, serial, .. } => {
                 self.last_serial = serial;
+                self.press_serial = serial;
                 let seat = self.pointer.as_ref().map(|pointer| pointer.seat.clone());
                 match (edge, seat) {
                     (Some(edge), Some(seat)) if button_from_code(button) == Some(PointerButton::Left) => {
@@ -762,15 +803,27 @@ impl PointerHandler for Backend {
 }
 
 impl DataDeviceHandler for Backend {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _x: f64, _y: f64, _: &WlSurface) {}
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64, _: &WlSurface) {
+        self.follow_hanging(x, y);
+    }
 
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.input.hanging = None;
+        self.needs_drawing = true;
+    }
 
-    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _x: f64, _y: f64) {}
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64) {
+        self.follow_hanging(x, y);
+    }
 
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 
-    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.needs_drawing = true;
+        if let Some(hanging) = self.input.hanging.take() {
+            self.clipboard.take_drop(hanging.at);
+        }
+    }
 }
 
 impl DataOfferHandler for Backend {
@@ -782,8 +835,15 @@ impl DataOfferHandler for Backend {
 impl DataSourceHandler for Backend {
     fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
 
-    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, kind: String, pipe: WritePipe) {
-        self.clipboard.send(&kind, pipe);
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &WlDataSource,
+        kind: String,
+        pipe: WritePipe,
+    ) {
+        self.clipboard.send(source, &kind, pipe);
     }
 
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
@@ -792,7 +852,9 @@ impl DataSourceHandler for Backend {
 
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
 
-    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        self.clipboard.forget(source);
+    }
 
     fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
 }

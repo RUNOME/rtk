@@ -2,13 +2,12 @@
 
 use std::path::PathBuf;
 
-use super::input::Event;
 use crate::uri::{file_uri, path_from_uri};
 
 pub const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 /// The first form also says whether the files are moved.
 const FILES_WITH_ACTION: &str = "x-special/gnome-copied-files";
-const FILE_LIST: &str = "text/uri-list";
+pub const FILE_LIST: &str = "text/uri-list";
 pub const FILE_TYPES: [&str; 2] = [FILES_WITH_ACTION, FILE_LIST];
 
 /// Files to copy or move to where they are pasted.
@@ -57,13 +56,13 @@ impl Copied {
 }
 
 /// Reads what another program copied, or returns nothing if it is of no use.
-pub fn read(kind: &str, content: &str) -> Option<Event> {
+pub fn read(kind: &str, content: &str) -> Option<Copied> {
     if !FILE_TYPES.contains(&kind) {
-        return Some(Event::Pasted(content.to_owned()));
+        return Some(Copied::Text(content.to_owned()));
     }
     let files: Vec<PathBuf> = content.lines().filter_map(path_from_uri).collect();
     let is_cut = kind == FILES_WITH_ACTION && content.lines().next() == Some("cut");
-    (!files.is_empty()).then_some(Event::PastedFiles(CopiedFiles { files, is_cut }))
+    (!files.is_empty()).then_some(Copied::Files(CopiedFiles { files, is_cut }))
 }
 
 #[cfg(test)]
@@ -79,7 +78,7 @@ mod tests {
             let files = vec![PathBuf::from(name), PathBuf::from("/x")];
             let copied = CopiedFiles { files, is_cut };
             let written = Copied::Files(copied.clone()).write(FILES_WITH_ACTION);
-            assert_eq!(read(FILES_WITH_ACTION, &written), Some(Event::PastedFiles(copied)));
+            assert_eq!(read(FILES_WITH_ACTION, &written), Some(Copied::Files(copied)));
         }
     }
 
@@ -88,7 +87,7 @@ mod tests {
         let list = "# comment\r\nfile:///tmp/one\r\nfile://localhost/tmp/two\r\nhttps://example.org/\r\n";
         let files = vec![PathBuf::from("/tmp/one"), PathBuf::from("/tmp/two")];
         let expected = CopiedFiles { files, is_cut: false };
-        assert_eq!(read(FILE_LIST, list), Some(Event::PastedFiles(expected)));
+        assert_eq!(read(FILE_LIST, list), Some(Copied::Files(expected)));
         assert_eq!(read(FILE_LIST, "https://example.org/"), None);
     }
 
