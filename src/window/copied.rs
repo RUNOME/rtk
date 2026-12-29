@@ -1,29 +1,15 @@
 //! What can be copied, in the forms other programs understand.
 
-use std::{
-    ffi::OsStr,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-};
-
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
+use std::path::PathBuf;
 
 use super::input::Event;
+use crate::uri::{file_uri, path_from_uri};
 
 pub const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 /// The first form also says whether the files are moved.
 const FILES_WITH_ACTION: &str = "x-special/gnome-copied-files";
 const FILE_LIST: &str = "text/uri-list";
 pub const FILE_TYPES: [&str; 2] = [FILES_WITH_ACTION, FILE_LIST];
-
-const URI_START: &str = "file://";
-/// Letters an address contains as they are.
-const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'/')
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
 
 /// Files to copy or move to where they are pasted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,20 +23,6 @@ pub struct CopiedFiles {
 pub enum Copied {
     Text(String),
     Files(CopiedFiles),
-}
-
-/// Returns the address of a file, in which special letters are escaped.
-pub fn file_uri(path: &Path) -> String {
-    format!("{URI_START}{}", percent_encode(path.as_os_str().as_bytes(), ESCAPED))
-}
-
-/// Returns the file an address leads to, if it is on this computer.
-pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
-    let rest = uri.trim().strip_prefix(URI_START)?;
-    // The name of this computer can stand before the path.
-    let path = &rest[rest.find('/')?..];
-    let bytes: Vec<u8> = percent_decode_str(path).collect();
-    Some(PathBuf::from(OsStr::from_bytes(&bytes)))
 }
 
 impl Copied {
@@ -96,6 +68,8 @@ pub fn read(kind: &str, content: &str) -> Option<Event> {
 
 #[cfg(test)]
 mod tests {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
     use super::*;
 
     #[test]

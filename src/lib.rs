@@ -1,11 +1,15 @@
 //! Drawing, text and icons for RNOME.
 
+pub mod apps;
 pub mod canvas;
 pub mod color;
+pub mod file_apps;
+pub mod file_types;
 pub mod geometry;
 pub mod icons;
 pub mod text;
 pub mod text_area;
+pub mod uri;
 #[cfg(feature = "window")]
 pub mod window;
 

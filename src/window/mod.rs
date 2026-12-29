@@ -10,7 +10,7 @@ mod ui;
 use smithay_client_toolkit::reexports::calloop::ping::Ping;
 
 pub use backend::{WindowError, run};
-pub use copied::{CopiedFiles, file_uri, path_from_uri};
+pub use copied::CopiedFiles;
 pub use input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton};
 pub use ui::{CursorIcon, Id, Memory, Outcome, Request, Response, TextEvent, Tools, Ui, WindowState};
 
