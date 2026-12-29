@@ -7,7 +7,9 @@ use std::{
     rc::Rc,
 };
 
-use image::{DynamicImage, ImageDecoder, ImageReader, ImageResult};
+use image::{
+    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, ImageResult, codecs::png::PngEncoder,
+};
 use resvg::{
     tiny_skia::{IntSize, Pixmap, Transform},
     usvg::{Options, Resolvers, Tree},
@@ -112,6 +114,9 @@ pub fn load_bitmap(path: &Path) -> Option<Pixmap> {
 }
 
 fn read_thumbnail(path: &Path, longest_px: u32) -> ImageResult<DynamicImage> {
+    // Summing up a whole photo for a single pixel would exceed what the image library can count.
+    const SMALLEST_PX: u32 = 32;
+    let longest_px = longest_px.max(SMALLEST_PX);
     // The content decides the format, because names can be wrong.
     let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     let orientation = decoder.orientation()?;
@@ -126,6 +131,13 @@ pub fn load_thumbnail(path: &Path, longest_px: u32) -> Option<Pixmap> {
         .inspect_err(|error| debug!(%error, ?path, "Could not read a photo"))
         .ok()?;
     pixmap_from(picture)
+}
+
+/// Turns pixels of four bytes each into the contents of a PNG file.
+pub fn encode_png(pixels_rgba: &[u8], width_px: u32, height_px: u32) -> ImageResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes).write_image(pixels_rgba, width_px, height_px, ExtendedColorType::Rgba8)?;
+    Ok(bytes)
 }
 
 /// Gives every pixel of a one color icon a new color.
@@ -276,5 +288,16 @@ mod tests {
     fn a_missing_icon_gives_nothing() {
         let mut loader = IconLoader::from_folders(&[]);
         assert!(loader.icon("no-such-icon", 32).is_none());
+    }
+
+    #[test]
+    fn a_large_photo_can_become_tiny() {
+        let file = std::env::temp_dir().join(format!("rtk-photo-{}.png", std::process::id()));
+        let photo = image::RgbImage::from_pixel(5000, 4000, image::Rgb([u8::MAX; 3]));
+        photo.save(&file).expect("the folder for temporary files is writable");
+        let small = load_thumbnail(&file, 1).expect("the photo is whole");
+        assert!(small.width() < 100);
+        assert_eq!(small.pixels()[0].red(), u8::MAX);
+        std::fs::remove_file(file).expect("the file is ours");
     }
 }
