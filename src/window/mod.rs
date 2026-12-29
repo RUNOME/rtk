@@ -6,6 +6,7 @@ mod copied;
 mod dragging;
 mod frame;
 mod input;
+mod screens;
 mod typing;
 mod ui;
 
@@ -15,6 +16,7 @@ pub use backend::{WindowError, run};
 pub use copied::{Copied, CopiedFiles};
 pub use dragging::{Dragged, DropKind, Hanging};
 pub use input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton};
+pub use screens::{Screen, ScreenMode};
 pub use typing::TypingPlace;
 pub use ui::{CursorIcon, DropResponse, Id, Memory, Outcome, Request, Response, TextEvent, Tools, Ui, WindowState};
 

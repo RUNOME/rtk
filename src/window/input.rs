@@ -7,6 +7,7 @@ pub use smithay_client_toolkit::seat::keyboard::Keysym;
 use super::{
     copied::{Copied, CopiedFiles},
     dragging::Hanging,
+    screens::Screen,
 };
 use crate::Point;
 
@@ -112,6 +113,8 @@ pub struct Input {
     pub has_focus: bool,
     /// What the user has typed with an input method so far, which is not part of any text yet.
     pub unfinished_text: String,
+    /// The screens of the computer, in the order they were connected.
+    pub screens: Vec<Screen>,
     pub now: Instant,
     /// Events that nothing has reacted to yet.
     pub events: Vec<Event>,
@@ -125,6 +128,7 @@ impl Input {
             modifiers: Modifiers::default(),
             has_focus: false,
             unfinished_text: String::new(),
+            screens: Vec::new(),
             now,
             events: Vec::new(),
         }

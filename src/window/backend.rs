@@ -71,6 +71,7 @@ use super::{
     dragging::{DragPicture, Dragged},
     frame::{Frame, ShadowCache, edge_cursor},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
+    screens::Screen,
     typing::Typing,
     ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
 };
@@ -896,16 +897,35 @@ impl ActivationHandler for Backend {
     fn new_token(&mut self, _token: String, _data: &RequestData<()>) {}
 }
 
+impl Backend {
+    /// Looks at the screens again, of which one may be about to go.
+    fn screens_changed(&mut self, gone: Option<&wl_output::WlOutput>) {
+        let known = self.outputs.outputs().filter(|output| Some(output) != gone);
+        let infos = known.filter_map(|output| self.outputs.info(&output));
+        let screens: Vec<Screen> = infos.filter_map(|info| Screen::new(&info)).collect();
+        if screens != self.input.screens {
+            self.input.screens = screens;
+            self.needs_drawing = true;
+        }
+    }
+}
+
 impl OutputHandler for Backend {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.outputs
     }
 
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.screens_changed(None);
+    }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.screens_changed(None);
+    }
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, gone: wl_output::WlOutput) {
+        self.screens_changed(Some(&gone));
+    }
 }
 
 impl ShmHandler for Backend {
