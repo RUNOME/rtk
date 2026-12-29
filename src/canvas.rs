@@ -14,6 +14,8 @@ const QUARTER_CIRCLE_CONTROL: f32 = 0.552_284_8;
 pub struct Canvas {
     pixmap: Pixmap,
     scale: f32,
+    /// Turns positions into pixels so that the size given fills the last pixel too.
+    fit: Transform,
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -57,9 +59,12 @@ fn blend(over: PremultipliedColorU8, under: PremultipliedColorU8) -> Option<Prem
 impl Canvas {
     /// Creates an empty canvas, at least one pixel in size.
     pub fn new(size: Size, scale: f32) -> Self {
-        let pixels = |length: f32| ((length * scale).ceil() as u32).max(1);
+        // Pictures are shown at whole points, so this is the number of pixels they cover on the screen.
+        let pixels = |length: f32| ((length.round() * scale).round() as u32).max(1);
         let pixmap = Pixmap::new(pixels(size.width), pixels(size.height)).expect("a canvas has a valid size");
-        Self { pixmap, scale }
+        let ratio = |pixels: u32, length: f32| if length > 0.0 { pixels as f32 / length } else { scale };
+        let fit = Transform::from_scale(ratio(pixmap.width(), size.width), ratio(pixmap.height(), size.height));
+        Self { pixmap, scale, fit }
     }
 
     pub fn scale(&self) -> f32 {
@@ -80,7 +85,7 @@ impl Canvas {
     }
 
     fn transform(&self) -> Transform {
-        Transform::from_scale(self.scale, self.scale)
+        self.fit
     }
 
     pub fn fill_rounded(&mut self, rect: Rect, radius: f32, color: Color) {
@@ -164,12 +169,12 @@ impl Canvas {
     /// Draws a picture stretched over a rectangle.
     pub fn draw_picture(&mut self, picture: &Pixmap, rect: Rect) {
         let transform = Transform::from_row(
-            rect.width * self.scale / picture.width() as f32,
+            rect.width * self.fit.sx / picture.width() as f32,
             0.0,
             0.0,
-            rect.height * self.scale / picture.height() as f32,
-            rect.x * self.scale,
-            rect.y * self.scale,
+            rect.height * self.fit.sy / picture.height() as f32,
+            rect.x * self.fit.sx,
+            rect.y * self.fit.sy,
         );
         let paint = PixmapPaint {
             quality: FilterQuality::Bilinear,
@@ -183,8 +188,8 @@ impl Canvas {
         let whole = Rect::new(
             0.0,
             0.0,
-            self.pixmap.width() as f32 / self.scale,
-            self.pixmap.height() as f32 / self.scale,
+            self.pixmap.width() as f32 / self.fit.sx,
+            self.pixmap.height() as f32 / self.fit.sy,
         );
         let Some(path) = rounded_path(whole, radius).filter(|_| radius > 0.0) else {
             return;
@@ -224,6 +229,18 @@ mod tests {
     fn scale_changes_the_number_of_pixels() {
         let canvas = Canvas::new(Size::new(10.0, 5.0), 1.5);
         assert_eq!((canvas.width_px(), canvas.height_px()), (15, 8));
+    }
+
+    #[test]
+    fn a_filled_canvas_has_no_faded_edge_at_any_scale() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for length in [1.0, 7.0, 33.0] {
+                let mut canvas = Canvas::new(Size::new(length, length), scale);
+                canvas.fill(Rect::new(0.0, 0.0, length, length), Color::WHITE);
+                let is_solid = canvas.pixmap.pixels().iter().all(|pixel| pixel.alpha() == u8::MAX);
+                assert!(is_solid, "{length} points at scale {scale}");
+            }
+        }
     }
 
     #[test]
