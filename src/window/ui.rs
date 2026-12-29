@@ -11,8 +11,12 @@ use super::{
     copied::{Copied, CopiedFiles},
     dragging::{Dragged, DropKind},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
+    typing::TypingPlace,
 };
-use crate::{Canvas, IconLoader, Point, Rect, TextEngine};
+use crate::{Canvas, Color, IconLoader, Point, Rect, TextEngine, TextStyle};
+
+/// The line that marks text an input method has not finished.
+const UNFINISHED_LINE_HEIGHT: f32 = 1.0;
 
 /// Recognizes a control from one drawing to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +101,8 @@ pub struct Outcome {
     pub is_outdated: bool,
     /// What the part of the window under the dragged thing can take.
     pub accepted: Option<DropKind>,
+    /// Where text is typed now, or nothing where no input method may see the keys.
+    pub typing: Option<TypingPlace>,
 }
 
 /// What the pointer does with one control.
@@ -394,6 +400,26 @@ impl<'a> Ui<'a> {
         })
     }
 
+    /// Offers the part of the window with the keyboard to input methods and shows their unfinished text there.
+    pub fn type_at(&mut self, id: Id, caret: Rect, style: TextStyle, background: Color) {
+        if !self.input.has_focus || !self.has_focus(id) {
+            return;
+        }
+        self.outcome.typing = Some(TypingPlace { id, caret });
+        let text = &self.input.unfinished_text;
+        if text.is_empty() {
+            return;
+        }
+        let width = self.text.measure(text, style).width.ceil();
+        let left = caret.x.min(self.area.x + self.area.width - width).max(self.area.x);
+        let place = Rect::new(left, caret.y, width, caret.height);
+        self.canvas.fill(place, background);
+        self.text.draw(self.canvas, text, place, style);
+        let line_top = place.y + place.height - UNFINISHED_LINE_HEIGHT;
+        let line = Rect::new(left, line_top, width, UNFINISHED_LINE_HEIGHT);
+        self.canvas.fill(line, style.color);
+    }
+
     /// Takes the scrolling over an area.
     pub fn take_scroll(&mut self, rect: Rect) -> Option<Point> {
         self.pointer_in(rect)?;
@@ -520,6 +546,25 @@ mod tests {
         let cut_off = bench.draw(&click, |ui| ui.clipped(TOP, |ui| ui.control(Id::new("b"), AREA)));
         assert_eq!((covered.is_clicked, covered.is_hovered), (false, false));
         assert_eq!((cut_off.is_clicked, cut_off.is_hovered), (false, false));
+    }
+
+    #[test]
+    fn only_the_part_with_the_keyboard_offers_itself_to_input_methods() {
+        let mut bench = Bench::new();
+        let (used, other) = (Id::new("used"), Id::new("other"));
+        let style = TextStyle::new(14.0, Color::WHITE);
+        let mut typing_with_focus = |has_focus: bool| {
+            bench.draw(&[], |ui| {
+                ui.input.has_focus = has_focus;
+                ui.focus(used);
+                for id in [used, other] {
+                    ui.type_at(id, TOP, style, Color::BLACK);
+                }
+                ui.outcome.typing.map(|place| place.id)
+            })
+        };
+        assert_eq!(typing_with_focus(true), Some(used));
+        assert_eq!(typing_with_focus(false), None);
     }
 
     #[test]

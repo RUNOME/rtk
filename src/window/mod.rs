@@ -6,6 +6,7 @@ mod copied;
 mod dragging;
 mod frame;
 mod input;
+mod typing;
 mod ui;
 
 use smithay_client_toolkit::reexports::calloop::ping::Ping;
@@ -14,6 +15,7 @@ pub use backend::{WindowError, run};
 pub use copied::{Copied, CopiedFiles};
 pub use dragging::{Dragged, DropKind, Hanging};
 pub use input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton};
+pub use typing::TypingPlace;
 pub use ui::{CursorIcon, DropResponse, Id, Memory, Outcome, Request, Response, TextEvent, Tools, Ui, WindowState};
 
 use crate::{Color, Size};

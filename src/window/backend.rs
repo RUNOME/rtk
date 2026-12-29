@@ -71,6 +71,7 @@ use super::{
     dragging::{DragPicture, Dragged},
     frame::{Frame, ShadowCache, edge_cursor},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
+    typing::Typing,
     ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
 };
 use crate::{Canvas, IconLoader, Point, Rect, Size, TextEngine};
@@ -108,7 +109,7 @@ fn failed<E: Into<Box<dyn Error + Send + Sync>>>(problem: &'static str) -> impl 
 }
 
 /// Marks objects whose events need no answer.
-struct Silent;
+pub(super) struct Silent;
 
 impl<I: Proxy> Dispatch2<I, Backend> for Silent {
     fn event(&self, _: &mut Backend, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<Backend>) {}
@@ -151,7 +152,8 @@ pub struct Backend {
     text: TextEngine,
     icons: IconLoader,
     memory: Memory,
-    input: Input,
+    pub(super) input: Input,
+    pub(super) typing: Typing,
 
     connection: Connection,
     queue: QueueHandle<Self>,
@@ -189,7 +191,7 @@ pub struct Backend {
     scale: f32,
     is_configured: bool,
     is_waiting_for_frame: bool,
-    needs_drawing: bool,
+    pub(super) needs_drawing: bool,
     redraw_at: Option<Instant>,
     is_open: bool,
 }
@@ -257,6 +259,7 @@ where
         icons: IconLoader::new(),
         memory: Memory::default(),
         input: Input::new(Instant::now()),
+        typing: Typing::new(&globals, &queue),
         connection,
         queue: queue.clone(),
         loop_handle: handle,
@@ -344,7 +347,7 @@ impl Backend {
         Frame::new(self.size, self.state.is_floating())
     }
 
-    fn push(&mut self, event: Event) {
+    pub(super) fn push(&mut self, event: Event) {
         self.input.events.push(event);
         self.needs_drawing = true;
     }
@@ -410,6 +413,11 @@ impl Backend {
         }
         if self.input.hanging.is_some() {
             self.clipboard.answer_hanging(outcome.accepted);
+        }
+        let margin = self.window_frame().margin() as f32;
+        if self.typing.tell(outcome.typing, margin) && !self.input.unfinished_text.is_empty() {
+            self.input.unfinished_text.clear();
+            self.needs_drawing = true;
         }
         for request in outcome.requests {
             self.do_request(request);
@@ -692,6 +700,7 @@ impl SeatHandler for Backend {
 
     fn new_capability(&mut self, _: &Connection, queue: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
         self.clipboard.follow_seat(&seat, queue);
+        self.typing.follow_seat(&seat, queue);
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             let on_repeat = Box::new(|backend: &mut Self, _: &WlKeyboard, event| backend.press_key(event));
             let handle = self.loop_handle.clone();
@@ -736,6 +745,7 @@ impl SeatHandler for Backend {
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {
         self.clipboard.leave_seat();
+        self.typing.leave_seat();
     }
 }
 

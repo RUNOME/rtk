@@ -323,6 +323,18 @@ impl TextArea {
         })
     }
 
+    /// Returns where letters are added, after the text was laid out for the same area.
+    pub fn caret_area(&self, area: Rect) -> Option<Rect> {
+        let (x, y) = self.editor.cursor_position()?;
+        let height = self.style.size * LINE_HEIGHT_RATIO;
+        Some(Rect::new(
+            area.x + x as f32 / self.scale,
+            area.y + y as f32 / self.scale,
+            1.0,
+            height,
+        ))
+    }
+
     /// Draws the visible part after it was laid out for the same area.
     pub fn draw(&mut self, engine: &mut TextEngine, canvas: &mut Canvas, look: &TextAreaLook, area: Rect) {
         const HIDDEN: GlyphColor = GlyphColor::rgba(0, 0, 0, 0);

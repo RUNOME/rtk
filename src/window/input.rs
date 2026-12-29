@@ -110,6 +110,8 @@ pub struct Input {
     pub hanging: Option<Hanging>,
     pub modifiers: Modifiers,
     pub has_focus: bool,
+    /// What the user has typed with an input method so far, which is not part of any text yet.
+    pub unfinished_text: String,
     pub now: Instant,
     /// Events that nothing has reacted to yet.
     pub events: Vec<Event>,
@@ -122,6 +124,7 @@ impl Input {
             hanging: None,
             modifiers: Modifiers::default(),
             has_focus: false,
+            unfinished_text: String::new(),
             now,
             events: Vec::new(),
         }
