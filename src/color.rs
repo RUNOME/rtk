@@ -46,6 +46,17 @@ impl Color {
     }
 
     /// Returns the color with an opacity from 0 to 1.
+    /// Returns a color between two, where the share says how much of the other there is.
+    pub fn mix(self, other: Self, share: f32) -> Self {
+        let between = |own: u8, other: u8| (f32::from(own) + (f32::from(other) - f32::from(own)) * share).round() as u8;
+        Self {
+            red: between(self.red, other.red),
+            green: between(self.green, other.green),
+            blue: between(self.blue, other.blue),
+            alpha: between(self.alpha, other.alpha),
+        }
+    }
+
     pub fn with_opacity(self, opacity: f32) -> Self {
         let alpha = (f32::from(u8::MAX) * opacity.clamp(0.0, 1.0)).round() as u8;
         Self { alpha, ..self }
@@ -61,6 +72,16 @@ mod tests {
         let color = Color::from_rgb(0x12_34_56);
         assert_eq!((color.red, color.green, color.blue), (0x12, 0x34, 0x56));
         assert_eq!(color.alpha, u8::MAX);
+    }
+
+    #[test]
+    fn a_mix_lies_between_both_colors() {
+        assert_eq!(Color::BLACK.mix(Color::WHITE, 0.0), Color::BLACK);
+        assert_eq!(Color::BLACK.mix(Color::WHITE, 1.0), Color::WHITE);
+        assert_eq!(
+            Color::from_rgb(0x00_64_c8).mix(Color::from_rgb(0x64_00_c8), 0.5),
+            Color::from_rgb(0x32_32_c8)
+        );
     }
 
     #[test]

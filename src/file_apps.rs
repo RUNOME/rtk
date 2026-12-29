@@ -131,8 +131,8 @@ impl FileApps {
     }
 }
 
-/// Makes an application the usual one for a kind of file.
-pub fn choose(kind: &str, app_id: &str) -> io::Result<()> {
+/// Makes an application the usual one for some kinds of files.
+pub fn choose(kinds: &[&str], app_id: &str) -> io::Result<()> {
     let folder = config_folder().ok_or_else(|| io::Error::other("there is no home folder"))?;
     fs::create_dir_all(&folder)?;
     let file = folder.join(LIST_FILE);
@@ -144,7 +144,8 @@ pub fn choose(kind: &str, app_id: &str) -> io::Result<()> {
     // The file can be a link to a folder with settings, where the link has to stay.
     let target = fs::canonicalize(&file).unwrap_or(file);
     let unfinished = target.with_extension("list.new");
-    fs::write(&unfinished, with_choice(&text, kind, app_id))?;
+    let text = kinds.iter().fold(text, |text, kind| with_choice(&text, kind, app_id));
+    fs::write(&unfinished, text)?;
     fs::rename(&unfinished, &target)
 }
 
