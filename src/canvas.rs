@@ -1,0 +1,252 @@
+//! A picture in memory that shapes, text and icons are drawn on.
+
+use resvg::tiny_skia::{
+    FillRule, FilterQuality, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Stroke,
+    Transform,
+};
+
+use crate::{Color, Point, Rect, Size};
+
+/// Control point distance that makes a cubic curve follow a quarter circle.
+const QUARTER_CIRCLE_CONTROL: f32 = 0.552_284_8;
+
+/// Positions are logical pixels, which the canvas turns into real ones.
+pub struct Canvas {
+    pixmap: Pixmap,
+    scale: f32,
+}
+
+fn paint(color: Color) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color.red, color.green, color.blue, color.alpha);
+    paint.anti_alias = true;
+    paint
+}
+
+fn rounded_path(rect: Rect, radius: f32) -> Option<Path> {
+    let radius = radius.clamp(0.0, rect.width.min(rect.height) / 2.0);
+    let bend = radius * (1.0 - QUARTER_CIRCLE_CONTROL);
+    let (left, top, right, bottom) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let mut path = PathBuilder::new();
+    path.move_to(left + radius, top);
+    path.line_to(right - radius, top);
+    path.cubic_to(right - bend, top, right, top + bend, right, top + radius);
+    path.line_to(right, bottom - radius);
+    path.cubic_to(right, bottom - bend, right - bend, bottom, right - radius, bottom);
+    path.line_to(left + radius, bottom);
+    path.cubic_to(left + bend, bottom, left, bottom - bend, left, bottom - radius);
+    path.line_to(left, top + radius);
+    path.cubic_to(left, top + bend, left + bend, top, left + radius, top);
+    path.close();
+    path.finish()
+}
+
+/// Lays a premultiplied color over another one.
+fn blend(over: PremultipliedColorU8, under: PremultipliedColorU8) -> Option<PremultipliedColorU8> {
+    let rest = u16::from(u8::MAX - over.alpha());
+    let mix = |top: u8, bottom: u8| top.saturating_add((u16::from(bottom) * rest / u16::from(u8::MAX)) as u8);
+    let alpha = mix(over.alpha(), under.alpha());
+    PremultipliedColorU8::from_rgba(
+        mix(over.red(), under.red()).min(alpha),
+        mix(over.green(), under.green()).min(alpha),
+        mix(over.blue(), under.blue()).min(alpha),
+        alpha,
+    )
+}
+
+impl Canvas {
+    /// Creates an empty canvas, at least one pixel in size.
+    pub fn new(size: Size, scale: f32) -> Self {
+        let pixels = |length: f32| ((length * scale).ceil() as u32).max(1);
+        let pixmap = Pixmap::new(pixels(size.width), pixels(size.height)).expect("a canvas has a valid size");
+        Self { pixmap, scale }
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub fn width_px(&self) -> u32 {
+        self.pixmap.width()
+    }
+
+    pub fn height_px(&self) -> u32 {
+        self.pixmap.height()
+    }
+
+    /// Returns the pixels as premultiplied red, green, blue and alpha bytes.
+    pub fn pixels(&self) -> &[u8] {
+        self.pixmap.data()
+    }
+
+    fn transform(&self) -> Transform {
+        Transform::from_scale(self.scale, self.scale)
+    }
+
+    pub fn fill_rounded(&mut self, rect: Rect, radius: f32, color: Color) {
+        if let Some(path) = rounded_path(rect, radius) {
+            let transform = self.transform();
+            self.pixmap
+                .fill_path(&path, &paint(color), FillRule::Winding, transform, None);
+        }
+    }
+
+    pub fn fill(&mut self, rect: Rect, color: Color) {
+        self.fill_rounded(rect, 0.0, color);
+    }
+
+    pub fn fill_circle(&mut self, center: Point, radius: f32, color: Color) {
+        let diameter = radius * 2.0;
+        self.fill_rounded(Rect::centered_at(center, Size::new(diameter, diameter)), radius, color);
+    }
+
+    /// Draws a line just inside the edge of a rounded rectangle.
+    pub fn stroke_rounded(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
+        let half = width / 2.0;
+        if let Some(path) = rounded_path(rect.inset(half), radius - half) {
+            let stroke = Stroke {
+                width,
+                ..Stroke::default()
+            };
+            let transform = self.transform();
+            self.pixmap.stroke_path(&path, &paint(color), &stroke, transform, None);
+        }
+    }
+
+    /// Draws a circle with a thin edge that is filled on the left side.
+    pub fn fill_half_circle(&mut self, rect: Rect, color: Color) {
+        const EDGE_WIDTH_SHARE: f32 = 0.125;
+        let radius = rect.width / 2.0;
+        self.stroke_rounded(rect, radius, rect.width * EDGE_WIDTH_SHARE, color);
+        let bend = radius * QUARTER_CIRCLE_CONTROL;
+        let center = rect.center();
+        let mut path = PathBuilder::new();
+        path.move_to(center.x, rect.y);
+        path.cubic_to(center.x - bend, rect.y, rect.x, center.y - bend, rect.x, center.y);
+        path.cubic_to(
+            rect.x,
+            center.y + bend,
+            center.x - bend,
+            rect.bottom(),
+            center.x,
+            rect.bottom(),
+        );
+        path.close();
+        if let Some(path) = path.finish() {
+            let transform = self.transform();
+            self.pixmap
+                .fill_path(&path, &paint(color), FillRule::Winding, transform, None);
+        }
+    }
+
+    /// Draws connected lines with round ends.
+    pub fn stroke_lines(&mut self, points: &[Point], width: f32, color: Color) {
+        let Some((first, rest)) = points.split_first() else {
+            return;
+        };
+        let mut path = PathBuilder::new();
+        path.move_to(first.x, first.y);
+        for point in rest {
+            path.line_to(point.x, point.y);
+        }
+        let stroke = Stroke {
+            width,
+            line_cap: resvg::tiny_skia::LineCap::Round,
+            line_join: resvg::tiny_skia::LineJoin::Round,
+            ..Stroke::default()
+        };
+        if let Some(path) = path.finish() {
+            let transform = self.transform();
+            self.pixmap.stroke_path(&path, &paint(color), &stroke, transform, None);
+        }
+    }
+
+    /// Draws a picture stretched over a rectangle.
+    pub fn draw_picture(&mut self, picture: &Pixmap, rect: Rect) {
+        let transform = Transform::from_row(
+            rect.width * self.scale / picture.width() as f32,
+            0.0,
+            0.0,
+            rect.height * self.scale / picture.height() as f32,
+            rect.x * self.scale,
+            rect.y * self.scale,
+        );
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        self.pixmap.draw_pixmap(0, 0, picture.as_ref(), &paint, transform, None);
+    }
+
+    /// Removes everything outside rounded corners.
+    pub fn clip_corners(&mut self, radius: f32) {
+        let whole = Rect::new(
+            0.0,
+            0.0,
+            self.pixmap.width() as f32 / self.scale,
+            self.pixmap.height() as f32 / self.scale,
+        );
+        let Some(path) = rounded_path(whole, radius).filter(|_| radius > 0.0) else {
+            return;
+        };
+        if let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) {
+            mask.fill_path(&path, FillRule::Winding, true, self.transform());
+            self.pixmap.apply_mask(&mask);
+        }
+    }
+
+    /// Blends one real pixel, ignoring positions outside the canvas.
+    pub(crate) fn blend_pixel(&mut self, x: i32, y: i32, color: Color) {
+        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+            return;
+        };
+        if x >= self.pixmap.width() || y >= self.pixmap.height() {
+            return;
+        }
+        let index = (y * self.pixmap.width() + x) as usize;
+        let over = resvg::tiny_skia::ColorU8::from_rgba(color.red, color.green, color.blue, color.alpha).premultiply();
+        let pixel = &mut self.pixmap.pixels_mut()[index];
+        if let Some(mixed) = blend(over, *pixel) {
+            *pixel = mixed;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alpha_at(canvas: &Canvas, x: u32, y: u32) -> u8 {
+        canvas.pixmap.pixel(x, y).expect("the pixel is on the canvas").alpha()
+    }
+
+    #[test]
+    fn scale_changes_the_number_of_pixels() {
+        let canvas = Canvas::new(Size::new(10.0, 5.0), 1.5);
+        assert_eq!((canvas.width_px(), canvas.height_px()), (15, 8));
+    }
+
+    #[test]
+    fn rounded_corners_stay_empty() {
+        let mut canvas = Canvas::new(Size::new(40.0, 40.0), 1.0);
+        canvas.fill_rounded(Rect::new(0.0, 0.0, 40.0, 40.0), 20.0, Color::WHITE);
+        assert_eq!(alpha_at(&canvas, 0, 0), 0);
+        assert_eq!(alpha_at(&canvas, 20, 20), u8::MAX);
+    }
+
+    #[test]
+    fn a_half_circle_is_filled_on_the_left() {
+        let mut canvas = Canvas::new(Size::new(16.0, 16.0), 1.0);
+        canvas.fill_half_circle(Rect::new(0.0, 0.0, 16.0, 16.0), Color::WHITE);
+        assert_eq!(alpha_at(&canvas, 5, 8), u8::MAX);
+        assert_eq!(alpha_at(&canvas, 10, 8), 0);
+    }
+
+    #[test]
+    fn pixels_outside_the_canvas_are_ignored() {
+        let mut canvas = Canvas::new(Size::new(2.0, 2.0), 1.0);
+        canvas.blend_pixel(-1, 0, Color::WHITE);
+        canvas.blend_pixel(0, 2, Color::WHITE);
+        assert!(canvas.pixels().iter().all(|byte| *byte == 0));
+    }
+}
