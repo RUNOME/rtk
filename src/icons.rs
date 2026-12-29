@@ -7,6 +7,7 @@ use std::{
     rc::Rc,
 };
 
+use image::{DynamicImage, ImageDecoder, ImageReader, ImageResult};
 use resvg::{
     tiny_skia::{IntSize, Pixmap, Transform},
     usvg::{Options, Resolvers, Tree},
@@ -91,12 +92,8 @@ fn render_svg(path: &Path, size_px: u32) -> Option<Pixmap> {
     Some(picture)
 }
 
-/// Reads a photo or bitmap icon from a file.
-pub fn load_bitmap(path: &Path) -> Option<Pixmap> {
-    let picture = image::open(path)
-        .inspect_err(|error| debug!(%error, ?path, "Could not read a picture"))
-        .ok()?
-        .into_rgba8();
+fn pixmap_from(picture: DynamicImage) -> Option<Pixmap> {
+    let picture = picture.into_rgba8();
     let size = IntSize::from_wh(picture.width(), picture.height())?;
     let mut data = picture.into_raw();
     for pixel in data.as_chunks_mut::<4>().0 {
@@ -104,6 +101,31 @@ pub fn load_bitmap(path: &Path) -> Option<Pixmap> {
         *pixel = [color.red(), color.green(), color.blue(), color.alpha()];
     }
     Pixmap::from_vec(data, size)
+}
+
+/// Reads a photo or bitmap icon from a file.
+pub fn load_bitmap(path: &Path) -> Option<Pixmap> {
+    let picture = image::open(path)
+        .inspect_err(|error| debug!(%error, ?path, "Could not read a picture"))
+        .ok()?;
+    pixmap_from(picture)
+}
+
+fn read_thumbnail(path: &Path, longest_px: u32) -> ImageResult<DynamicImage> {
+    // The content decides the format, because names can be wrong.
+    let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut picture = DynamicImage::from_decoder(decoder)?.thumbnail(longest_px, longest_px);
+    picture.apply_orientation(orientation);
+    Ok(picture)
+}
+
+/// Reads a small version of a photo, turned the way the camera was held.
+pub fn load_thumbnail(path: &Path, longest_px: u32) -> Option<Pixmap> {
+    let picture = read_thumbnail(path, longest_px)
+        .inspect_err(|error| debug!(%error, ?path, "Could not read a photo"))
+        .ok()?;
+    pixmap_from(picture)
 }
 
 /// Gives every pixel of a one color icon a new color.

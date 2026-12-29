@@ -7,7 +7,10 @@ use std::{
 
 pub use smithay_client_toolkit::seat::pointer::CursorIcon;
 
-use super::input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton};
+use super::{
+    copied::CopiedFiles,
+    input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
+};
 use crate::{Canvas, IconLoader, Point, Rect, TextEngine};
 
 /// Recognizes a control from one drawing to the next.
@@ -36,6 +39,9 @@ pub enum Request {
     Copy(String),
     /// The text arrives later as an event.
     Paste,
+    CopyFiles(CopiedFiles),
+    /// The files arrive later as an event.
+    PasteFiles,
 }
 
 /// How the desktop shows the window.

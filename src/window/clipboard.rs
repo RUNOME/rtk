@@ -1,8 +1,7 @@
-//! Copies text to other programs and gets it from them.
+//! Copies text and files to other programs and gets them from there.
 
 use std::{
     io::{Read, Write},
-    sync::Arc,
     thread,
 };
 
@@ -18,22 +17,25 @@ use smithay_client_toolkit::{
 };
 use tracing::warn;
 
-use super::backend::Backend;
+use super::{
+    backend::Backend,
+    copied::{Copied, read},
+    input::Event,
+};
 
-const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
-/// More text than this is not pasted, so another program cannot fill the memory.
+/// More than this is not pasted, so another program cannot fill the memory.
 const MAX_PASTE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct Clipboard {
     manager: DataDeviceManagerState,
     device: Option<DataDevice>,
-    copied: Option<(CopyPasteSource, Arc<str>)>,
-    pasted: Sender<String>,
+    copied: Option<(CopyPasteSource, Copied)>,
+    pasted: Sender<Event>,
 }
 
 impl Clipboard {
-    /// Pasted text arrives on the channel.
-    pub fn new(manager: DataDeviceManagerState, pasted: Sender<String>) -> Self {
+    /// What is pasted arrives on the channel.
+    pub fn new(manager: DataDeviceManagerState, pasted: Sender<Event>) -> Self {
         Self {
             manager,
             device: None,
@@ -54,58 +56,56 @@ impl Clipboard {
         self.device = device;
     }
 
-    /// Offers text, which needs the number of the key or button press that caused it.
-    pub fn copy(&mut self, text: String, serial: u32, queue: &QueueHandle<Backend>) {
+    /// Offers something, which needs the number of the key or button press that caused it.
+    pub fn copy(&mut self, copied: Copied, serial: u32, queue: &QueueHandle<Backend>) {
         let Some(device) = &self.device else {
             return;
         };
-        let source = self.manager.create_copy_paste_source(queue, TEXT_TYPES);
+        let source = self.manager.create_copy_paste_source(queue, copied.types());
         source.set_selection(device, serial);
-        self.copied = Some((source, text.into()));
+        self.copied = Some((source, copied));
     }
 
-    /// Drops copied text after another copy took its place.
+    /// Drops what was copied after another copy took its place.
     pub fn forget(&mut self, replaced: &WlDataSource) {
         self.copied.take_if(|(source, _)| source.inner() == replaced);
     }
 
-    /// Hands the copied text to a program that wants it.
-    pub fn send(&self, pipe: WritePipe) {
-        let Some((_, text)) = &self.copied else {
+    /// Hands what was copied to a program that wants it.
+    pub fn send(&self, kind: &str, pipe: WritePipe) {
+        let Some((_, copied)) = &self.copied else {
             return;
         };
-        let text = text.clone();
+        let content = copied.write(kind);
         in_background("copy", move || {
             let mut pipe = pipe;
             // The other program may stop reading, which is up to it.
-            if let Err(error) = pipe.write_all(text.as_bytes()) {
-                warn!(%error, "Another program did not take all the copied text");
+            if let Err(error) = pipe.write_all(content.as_bytes()) {
+                warn!(%error, "Another program did not take everything that was copied");
             }
         });
     }
 
-    pub fn paste(&self) {
-        // Our own text needs no way through the desktop.
-        if let Some((_, text)) = &self.copied {
-            self.deliver(text.to_string());
+    /// Asks for what was copied last, in the first of the given forms there is.
+    pub fn paste(&self, kinds: &[&'static str]) {
+        // What this program copied needs no way through the desktop.
+        if let Some((_, copied)) = &self.copied {
+            let offered = copied.types();
+            if let Some(kind) = kinds.iter().find(|kind| offered.contains(*kind)) {
+                deliver(&self.pasted, kind, &copied.write(kind));
+            }
             return;
         }
         let offer = self.device.as_ref().and_then(|device| device.data().selection_offer());
         if let Some(offer) = offer {
-            self.receive(&offer);
+            self.receive(&offer, kinds);
         }
     }
 
-    fn deliver(&self, text: String) {
-        if self.pasted.send(text).is_err() {
-            warn!("The window closed before the text was pasted");
-        }
-    }
-
-    fn receive(&self, offer: &SelectionOffer) {
+    fn receive(&self, offer: &SelectionOffer, kinds: &[&'static str]) {
         let kind = offer.with_mime_types(|offered| {
-            let is_offered = |kind: &&str| offered.iter().any(|other| other == *kind);
-            TEXT_TYPES.into_iter().find(is_offered)
+            let is_offered = |kind: &&&str| offered.iter().any(|other| other == **kind);
+            kinds.iter().find(is_offered).copied()
         });
         let Some(kind) = kind else {
             return;
@@ -113,7 +113,7 @@ impl Clipboard {
         let pipe = match offer.receive(kind.to_owned()) {
             Ok(pipe) => pipe,
             Err(error) => {
-                warn!(%error, "Could not ask for the copied text");
+                warn!(%error, "Could not ask for what was copied");
                 return;
             }
         };
@@ -122,15 +122,17 @@ impl Clipboard {
             let mut bytes = Vec::new();
             match pipe.take(MAX_PASTE_BYTES + 1).read_to_end(&mut bytes) {
                 Ok(_) if bytes.len() as u64 > MAX_PASTE_BYTES => warn!("The copied text is too long to paste"),
-                Ok(_) => {
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    if pasted.send(text).is_err() {
-                        warn!("The window closed before the text was pasted");
-                    }
-                }
-                Err(error) => warn!(%error, "Could not read the copied text"),
+                Ok(_) => deliver(&pasted, kind, &String::from_utf8_lossy(&bytes)),
+                Err(error) => warn!(%error, "Could not read what was copied"),
             }
         });
+    }
+}
+
+fn deliver(pasted: &Sender<Event>, kind: &str, content: &str) {
+    let event = read(kind, content);
+    if event.is_some_and(|event| pasted.send(event).is_err()) {
+        warn!("The window closed before anything was pasted");
     }
 }
 

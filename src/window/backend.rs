@@ -60,6 +60,7 @@ use tracing::{error, warn};
 use super::{
     App, Waker, WindowOptions,
     clipboard::Clipboard,
+    copied::{Copied, FILE_TYPES, TEXT_TYPES},
     frame::{Frame, edge_cursor},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
     ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
@@ -224,8 +225,8 @@ where
     let (pasted, pastes) = channel::channel();
     handle
         .insert_source(pastes, |event, (), backend| {
-            if let channel::Event::Msg(text) = event {
-                backend.push(Event::Pasted(text));
+            if let channel::Event::Msg(pasted) = event {
+                backend.push(pasted);
             }
         })
         .map_err(|error| failed("could not wait for the clipboard")(error.error))?;
@@ -402,8 +403,10 @@ impl Backend {
             Request::ToggleFullscreen if self.state.is_fullscreen => self.window.unset_fullscreen(),
             Request::ToggleFullscreen => self.window.set_fullscreen(None),
             Request::Close => self.close(),
-            Request::Copy(text) => self.clipboard.copy(text, self.last_serial, &self.queue),
-            Request::Paste => self.clipboard.paste(),
+            Request::Copy(text) => self.clipboard.copy(Copied::Text(text), self.last_serial, &self.queue),
+            Request::CopyFiles(files) => self.clipboard.copy(Copied::Files(files), self.last_serial, &self.queue),
+            Request::Paste => self.clipboard.paste(&TEXT_TYPES),
+            Request::PasteFiles => self.clipboard.paste(&FILE_TYPES),
         }
     }
 
@@ -759,15 +762,8 @@ impl DataOfferHandler for Backend {
 impl DataSourceHandler for Backend {
     fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
 
-    fn send_request(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &WlDataSource,
-        _kind: String,
-        pipe: WritePipe,
-    ) {
-        self.clipboard.send(pipe);
+    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, kind: String, pipe: WritePipe) {
+        self.clipboard.send(&kind, pipe);
     }
 
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {

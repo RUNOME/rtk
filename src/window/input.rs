@@ -4,6 +4,7 @@ use std::time::Instant;
 
 pub use smithay_client_toolkit::seat::keyboard::Keysym;
 
+use super::copied::CopiedFiles;
 use crate::Point;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +91,7 @@ pub enum Event {
     },
     Key(KeyPress),
     Pasted(String),
+    PastedFiles(CopiedFiles),
 }
 
 /// Everything the user did since the last drawing.
