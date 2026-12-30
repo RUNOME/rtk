@@ -403,6 +403,24 @@ impl<'a> Ui<'a> {
             .is_some()
     }
 
+    /// Returns the place of the tab that Alt and a digit ask for, where the first one is 0.
+    pub fn tab_shortcut(&mut self) -> Option<usize> {
+        const DIGITS: [Keysym; 9] = [
+            Keysym::_1,
+            Keysym::_2,
+            Keysym::_3,
+            Keysym::_4,
+            Keysym::_5,
+            Keysym::_6,
+            Keysym::_7,
+            Keysym::_8,
+            Keysym::_9,
+        ];
+        DIGITS
+            .into_iter()
+            .position(|digit| self.shortcut(Modifiers::ALT, digit))
+    }
+
     /// Takes the next key or pasted text for a control that has the focus.
     pub fn take_text_event(&mut self) -> Option<TextEvent> {
         if self.is_covered {

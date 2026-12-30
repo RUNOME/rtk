@@ -237,6 +237,14 @@ impl TextArea {
         }
     }
 
+    /// Moves the caret to the start of a line, or of the last one when there are fewer.
+    pub fn go_to_line(&mut self, line: usize) {
+        self.close_step();
+        let line = line.min(self.line_count().saturating_sub(1));
+        self.editor.set_selection(Selection::None);
+        self.editor.set_cursor(Cursor::new(line, 0));
+    }
+
     pub fn select_all(&mut self) {
         let end = self.editor.with_buffer(|buffer| {
             let line = buffer.lines.len().saturating_sub(1);
@@ -477,6 +485,17 @@ mod tests {
         let mut engine = TextEngine::new();
         for text in ["", "one", "one\n", "one\r\ntwo\r\n", "\n\nmixed\r\nends\n"] {
             assert_eq!(area(&mut engine, text).text(), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_after_the_end_is_the_last_one() {
+        let mut engine = TextEngine::new();
+        for (line, expected) in [(1, "one\n!two\nthree"), (9, "one\ntwo\n!three")] {
+            let mut area = area(&mut engine, "one\ntwo\nthree");
+            area.go_to_line(line);
+            area.edit(&mut engine, Edit::Insert("!".to_owned()));
+            assert_eq!(area.text(), expected);
         }
     }
 
