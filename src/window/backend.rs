@@ -40,6 +40,10 @@ use smithay_client_toolkit::{
                 wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
                 wp_fractional_scale_v1::{self, WpFractionalScaleV1},
             },
+            keyboard_shortcuts_inhibit::zv1::client::{
+                zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+                zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
+            },
             primary_selection::zv1::client::{
                 zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
                 zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
@@ -179,6 +183,9 @@ pub struct Backend {
     pub(super) window: Window,
     viewporter: Option<WpViewporter>,
     viewport: Option<WpViewport>,
+    shortcuts_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    /// Exists while the window gets the shortcuts of the desktop.
+    shortcuts_inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
 
     keyboard: Option<WlKeyboard>,
     pointer: Option<Pointer>,
@@ -294,6 +301,8 @@ where
         window,
         viewporter,
         viewport,
+        shortcuts_manager: globals.bind(&queue, 1..=1, Silent).ok(),
+        shortcuts_inhibitor: None,
         keyboard: None,
         pointer: None,
         touchscreen: None,
@@ -525,7 +534,24 @@ impl Backend {
             Request::OfferMarked(text) => self.clipboard.mark(text, self.last_serial, &self.queue),
             Request::PasteMarked => self.clipboard.paste_marked(),
             Request::PasteFiles => self.clipboard.paste(&FILE_TYPES),
+            Request::TakeShortcuts(is_wanted) => self.take_shortcuts(is_wanted),
             Request::Drag(dragged) => self.start_drag(dragged),
+        }
+    }
+
+    fn take_shortcuts(&mut self, is_wanted: bool) {
+        if !is_wanted {
+            if let Some(inhibitor) = self.shortcuts_inhibitor.take() {
+                inhibitor.destroy();
+            }
+            return;
+        }
+        let Some((manager, seat)) = self.shortcuts_manager.as_ref().zip(self.seat.as_ref()) else {
+            return;
+        };
+        if self.shortcuts_inhibitor.is_none() {
+            let surface = self.window.wl_surface();
+            self.shortcuts_inhibitor = Some(manager.inhibit_shortcuts(surface, seat, &self.queue, Silent));
         }
     }
 

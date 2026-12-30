@@ -138,7 +138,7 @@ impl Input {
     }
 
     /// Takes out the first event that matches.
-    pub fn take<T>(&mut self, mut matches: impl FnMut(&Event) -> Option<T>) -> Option<T> {
+    pub(super) fn take<T>(&mut self, mut matches: impl FnMut(&Event) -> Option<T>) -> Option<T> {
         let (index, found) = self
             .events
             .iter()

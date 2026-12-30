@@ -51,6 +51,8 @@ pub enum Request {
     CopyFiles(CopiedFiles),
     /// The files arrive later as an event.
     PasteFiles,
+    /// The desktop gives the window its own shortcuts too, or gets them back.
+    TakeShortcuts(bool),
     /// The pointer takes something along until the button is released.
     Drag(Dragged),
 }
@@ -390,17 +392,26 @@ impl<'a> Ui<'a> {
         response
     }
 
+    /// Returns whether a menu or a question lies over what is drawn now.
+    pub fn is_covered(&self) -> bool {
+        self.is_covered
+    }
+
+    /// Takes out the first event that matches, which stays for the question that covers this part, if any.
+    pub fn take<T>(&mut self, matches: impl FnMut(&Event) -> Option<T>) -> Option<T> {
+        if self.is_covered {
+            return None;
+        }
+        self.input.take(matches)
+    }
+
     /// Returns whether a shortcut was pressed, and keeps it from other controls.
     pub fn shortcut(&mut self, modifiers: Modifiers, key: Keysym) -> bool {
-        if self.is_covered {
-            return false;
-        }
-        self.input
-            .take(|event| match event {
-                Event::Key(press) => press.is(modifiers, key).then_some(()),
-                _ => None,
-            })
-            .is_some()
+        self.take(|event| match event {
+            Event::Key(press) => press.is(modifiers, key).then_some(()),
+            _ => None,
+        })
+        .is_some()
     }
 
     /// Returns the place of the tab that Alt and a digit ask for, where the first one is 0.
@@ -423,10 +434,7 @@ impl<'a> Ui<'a> {
 
     /// Takes the next key or pasted text for a control that has the focus.
     pub fn take_text_event(&mut self) -> Option<TextEvent> {
-        if self.is_covered {
-            return None;
-        }
-        self.input.take(|event| match event {
+        self.take(|event| match event {
             Event::Key(press) => Some(TextEvent::Key(press.clone())),
             Event::Pasted(text) => Some(TextEvent::Pasted(text.clone())),
             _ => None,
@@ -582,6 +590,21 @@ mod tests {
         let cut_off = bench.draw(&click, |ui| ui.clipped(TOP, |ui| ui.control(Id::new("b"), AREA)));
         assert_eq!((covered.is_clicked, covered.is_hovered), (false, false));
         assert_eq!((cut_off.is_clicked, cut_off.is_hovered), (false, false));
+    }
+
+    #[test]
+    fn a_covered_part_leaves_the_release_to_the_question_over_it() {
+        let mut bench = Bench::new();
+        let answer = Id::new("answer");
+        let is_release = |event: &Event| matches!(event, Event::Release { .. }).then_some(());
+        let mut draw = |event: Event| {
+            bench.draw(&[event], |ui| {
+                ui.covered(true, |ui| ui.take(is_release));
+                ui.control(answer, TOP).is_clicked
+            })
+        };
+        assert!(!draw(press(INSIDE_TOP)));
+        assert!(draw(release(INSIDE_TOP)));
     }
 
     #[test]
