@@ -6,6 +6,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use crate::{icons::data_folders, uri::file_uri};
@@ -229,6 +230,33 @@ fn entry_files(folder: &Path, prefix: &str, found: &mut Vec<(String, PathBuf)>) 
     }
 }
 
+/// The entry files of all applications and when they changed, which tells whether to read them again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntryFiles(Vec<(PathBuf, Option<SystemTime>)>);
+
+impl EntryFiles {
+    pub fn find() -> Self {
+        Self::find_in(&data_folders())
+    }
+
+    fn find_in(folders: &[PathBuf]) -> Self {
+        let mut files = Vec::new();
+        for folder in folders {
+            entry_files(&folder.join("applications"), "", &mut files);
+        }
+        let changed = |path: &Path| fs::metadata(path).and_then(|about| about.modified()).ok();
+        let mut files: Vec<_> = files
+            .into_iter()
+            .map(|(_, path)| {
+                let time = changed(&path);
+                (path, time)
+            })
+            .collect();
+        files.sort_unstable();
+        Self(files)
+    }
+}
+
 /// How well an application fits a search, lower being better.
 fn rank(app: &App, query: &str) -> Option<u8> {
     let name = app.name.to_lowercase();
@@ -364,6 +392,25 @@ mod tests {
             keywords: keywords.to_owned(),
             ..App::default()
         }
+    }
+
+    #[test]
+    fn new_changed_and_removed_entry_files_are_noticed() {
+        let folder = env::temp_dir().join(format!("rtk-entry-files-{}", std::process::id()));
+        let applications = folder.join("applications");
+        fs::create_dir_all(&applications).expect("the folder can be made");
+        let find = || EntryFiles::find_in(std::slice::from_ref(&folder));
+        let empty = find();
+        let file = applications.join("new.desktop");
+        fs::write(&file, "").expect("the file can be written");
+        let added = find();
+        assert_ne!(added, empty);
+        assert_eq!(added, find());
+        let open = fs::File::options().write(true).open(&file).expect("the file opens");
+        open.set_modified(SystemTime::UNIX_EPOCH).expect("the time can be set");
+        assert_ne!(find(), added);
+        fs::remove_dir_all(&folder).expect("the folder can be removed");
+        assert_eq!(find(), empty);
     }
 
     #[test]
