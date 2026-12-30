@@ -1,6 +1,7 @@
 //! Talks to the desktop on behalf of one window.
 
 use std::{
+    collections::VecDeque,
     error::Error,
     fmt,
     num::NonZeroU32,
@@ -70,7 +71,7 @@ use super::{
     copied::{Copied, FILE_TYPES, TEXT_TYPES},
     dragging::{DragPicture, Dragged},
     frame::{Frame, ShadowCache, edge_cursor},
-    input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
+    input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton, next_step},
     screens::Screen,
     typing::Typing,
     ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
@@ -79,6 +80,8 @@ use crate::{Canvas, IconLoader, Point, Rect, Size, TextEngine};
 
 /// How often a window is drawn again at once because a click changed it.
 const MAX_PASSES: usize = 3;
+/// How many steps of what the user did fit into one picture.
+const MAX_STEPS: usize = 16;
 const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
 const DOUBLE_CLICK_DISTANCE: f32 = 5.0;
 const PIXELS_PER_WHEEL_STEP: f32 = 60.0;
@@ -384,7 +387,17 @@ impl Backend {
     fn draw_content(&mut self) -> Canvas {
         self.input.now = Instant::now();
         let area = Rect::from_size(self.size);
-        for pass in 1.. {
+        let mut waiting = VecDeque::new();
+        let mut steps = 0;
+        let mut passes = 0;
+        loop {
+            // Things that happened while the last step was drawn come after everything older.
+            waiting.extend(self.input.events.drain(..));
+            if passes == 0 {
+                self.input.events = next_step(&mut waiting);
+                steps += 1;
+            }
+            passes += 1;
             let mut canvas = Canvas::new(self.size, self.scale);
             canvas.fill(area, self.app.background());
             let tools = Tools {
@@ -396,13 +409,23 @@ impl Backend {
             self.app.show(&mut ui);
             let outcome = ui.finish();
             self.input.events.clear();
-            let is_outdated = outcome.is_outdated;
+            let is_settled = !outcome.is_outdated || passes == MAX_PASSES;
             self.follow(outcome);
-            if !is_outdated || pass == MAX_PASSES {
+            if !is_settled {
+                continue;
+            }
+            passes = 0;
+            if waiting.is_empty() && self.input.events.is_empty() {
+                return canvas;
+            }
+            if steps == MAX_STEPS {
+                // The rest comes with the next picture, so the window never looks stuck.
+                waiting.extend(self.input.events.drain(..));
+                self.input.events = waiting.into();
+                self.needs_drawing = true;
                 return canvas;
             }
         }
-        unreachable!("the loop only ends by returning")
     }
 
     /// Does what the program asked for.

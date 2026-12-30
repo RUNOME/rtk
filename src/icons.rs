@@ -114,6 +114,14 @@ pub fn load_bitmap(path: &Path) -> Option<Pixmap> {
     pixmap_from(picture)
 }
 
+/// Reads a picture that is part of a program.
+pub fn decode_bitmap(bytes: &[u8]) -> Option<Pixmap> {
+    let picture = image::load_from_memory(bytes)
+        .inspect_err(|error| debug!(%error, "Could not read a picture"))
+        .ok()?;
+    pixmap_from(picture)
+}
+
 fn read_thumbnail(path: &Path, longest_px: u32) -> ImageResult<DynamicImage> {
     // Summing up a whole photo for a single pixel would exceed what the image library can count.
     const SMALLEST_PX: u32 = 32;

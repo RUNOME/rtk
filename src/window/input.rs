@@ -1,6 +1,6 @@
 //! What the user did since the window was drawn last.
 
-use std::time::Instant;
+use std::{collections::VecDeque, time::Instant};
 
 pub use smithay_client_toolkit::seat::keyboard::Keysym;
 
@@ -146,6 +146,20 @@ impl Input {
     }
 }
 
+/// Takes out the next events up to one that may move the keyboard to another control.
+///
+/// What was typed after that belongs to the new control, which is known only after drawing again.
+pub(super) fn next_step(waiting: &mut VecDeque<Event>) -> Vec<Event> {
+    let may_move_keyboard = |event: &Event| match event {
+        Event::Key(press) => press.typed().is_none(),
+        Event::Press { .. } | Event::Release { .. } => true,
+        _ => false,
+    };
+    let end = waiting.iter().position(may_move_keyboard);
+    let count = end.map_or(waiting.len(), |index| index + 1);
+    waiting.drain(..count).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +170,21 @@ mod tests {
             text: Some(text.to_owned()),
             modifiers,
         }
+    }
+
+    #[test]
+    fn letters_after_a_change_of_the_keyboard_wait() {
+        let keys = [
+            (Keysym::a, "a"),
+            (Keysym::Tab, "\t"),
+            (Keysym::b, "b"),
+            (Keysym::c, "c"),
+        ];
+        let mut waiting: VecDeque<_> = keys
+            .map(|(key, text)| Event::Key(press(key, text, Modifiers::NONE)))
+            .into();
+        let mut step = || next_step(&mut waiting).len();
+        assert_eq!([step(), step(), step()], [2, 2, 0]);
     }
 
     #[test]

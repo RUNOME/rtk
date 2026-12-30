@@ -394,6 +394,11 @@ impl AppSystem {
         self.apps.iter().position(|app| app.id == id)
     }
 
+    /// Finds an application by the name people know it by.
+    pub fn with_name(&self, name: &str) -> Option<usize> {
+        self.apps.iter().position(|app| app.name.eq_ignore_ascii_case(name))
+    }
+
     /// Finds the application a window belongs to.
     pub fn of_window(&self, app_id: &str) -> Option<usize> {
         if app_id.is_empty() {
