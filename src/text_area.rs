@@ -163,6 +163,11 @@ impl TextArea {
             Edit::Indent => self.editor.action(fonts, Action::Indent),
             Edit::Unindent => self.editor.action(fonts, Action::Unindent),
         }
+        self.finish_step(is_letter);
+    }
+
+    /// Keeps what changed since the start of the change, so that it can be undone.
+    fn finish_step(&mut self, is_letter: bool) {
         let Some(change) = self.editor.finish_change().filter(|change| !change.items.is_empty()) else {
             return;
         };
@@ -260,6 +265,43 @@ impl TextArea {
             _ => Action::TripleClick { x, y },
         };
         self.editor.action(&mut engine.fonts, action);
+    }
+
+    fn cursor_at(&self, at: Point) -> Option<Cursor> {
+        let (x, y) = self.pixel(at);
+        self.editor.with_buffer(|buffer| buffer.hit(x as f32, y as f32))
+    }
+
+    /// Returns whether a position relative to the area is on selected text.
+    pub fn is_on_selection(&self, at: Point) -> bool {
+        let bounds = self.editor.selection_bounds();
+        bounds
+            .zip(self.cursor_at(at))
+            .is_some_and(|((start, end), cursor)| start != end && (start..=end).contains(&cursor))
+    }
+
+    /// Moves the selected text to a position and keeps it selected.
+    pub fn move_selection(&mut self, at: Point) {
+        let selected = self.editor.selection_bounds().zip(self.selected_text());
+        let Some((((start, end), text), mut place)) = selected.zip(self.cursor_at(at)) else {
+            return;
+        };
+        if (start..=end).contains(&place) {
+            return;
+        }
+        if place > end {
+            // The text after the selection moves up when that is taken away.
+            if place.line == end.line {
+                place.index = place.index - end.index + start.index;
+            }
+            place.line -= end.line - start.line;
+        }
+        self.close_step();
+        self.editor.start_change();
+        self.editor.delete_range(start, end);
+        let moved_end = self.editor.insert_at(place, &text, None);
+        self.finish_step(false);
+        self.select(place, moved_end);
     }
 
     /// Selects from the last click to a position.
@@ -453,6 +495,34 @@ mod tests {
         type_text(&mut area, &mut engine, "x");
         area.redo();
         assert_eq!(area.text(), "onex");
+    }
+
+    #[test]
+    fn selected_text_moves_in_one_step() {
+        let mut engine = TextEngine::new();
+        let mut text = area(&mut engine, "one two\nthree");
+        let look = TextAreaLook {
+            style: TextStyle::new(14.0, Color::WHITE),
+            selection: Color::WHITE,
+            caret: None,
+            wraps: false,
+        };
+        text.lay_out(&mut engine, &look, AREA, 1.0);
+        let far_right = |line: f32| Point::new(AREA.width - 1.0, 14.0 * LINE_HEIGHT_RATIO * (line + 0.5));
+        text.select(Cursor::new(0, 0), Cursor::new(0, 4));
+        text.move_selection(far_right(0.0));
+        assert_eq!(text.text(), "twoone \nthree");
+        assert_eq!(text.selected_text().as_deref(), Some("one "));
+        text.undo();
+        assert_eq!(text.text(), "one two\nthree");
+        text.select(Cursor::new(0, 4), Cursor::new(1, 2));
+        text.lay_out(&mut engine, &look, AREA, 1.0);
+        text.move_selection(far_right(1.0));
+        assert_eq!(text.text(), "one reetwo\nth");
+        text.select(Cursor::new(0, 4), Cursor::new(0, 7));
+        text.lay_out(&mut engine, &look, AREA, 1.0);
+        text.move_selection(Point::new(0.0, 1.0));
+        assert_eq!(text.text(), "reeone two\nth");
     }
 
     #[test]

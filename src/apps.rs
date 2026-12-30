@@ -42,6 +42,8 @@ pub struct App {
     is_hidden: bool,
     /// Whether it helps to type other languages and works with this desktop.
     pub is_input_method: bool,
+    /// What the application is for, such as Game or Office.
+    pub categories: Vec<String>,
     /// Other words to find the application by.
     keywords: String,
     /// The name its windows report when it differs from the file name.
@@ -95,6 +97,15 @@ fn fill(command: &[String], files: &[PathBuf]) -> Vec<OsString> {
 }
 
 impl App {
+    /// Describes an application that has no entry file and cannot be started.
+    pub fn named(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
     /// Returns the command that starts it without a file.
     pub fn command(&self) -> Vec<String> {
         without_files(&self.command)
@@ -248,6 +259,7 @@ fn parse_entry(id: &str, text: &str, languages: &[String]) -> Option<App> {
         file_types: list(plain("MimeType")),
         is_hidden,
         is_input_method: id == FCITX || is_true(INPUT_METHOD_KEY),
+        categories: list(plain("Categories")),
         keywords: keywords.join(" ").to_lowercase(),
         window_class: plain("StartupWMClass").map(str::to_owned),
         actions: list(plain("Actions"))
@@ -363,7 +375,8 @@ impl AppSystem {
         Self::from_apps(apps)
     }
 
-    pub(crate) fn from_apps(mut apps: Vec<App>) -> Self {
+    /// Makes a list of applications that were not read from files.
+    pub fn from_apps(mut apps: Vec<App>) -> Self {
         apps.sort_by_key(|app| app.name.to_lowercase());
         Self { apps }
     }

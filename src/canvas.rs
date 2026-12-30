@@ -108,6 +108,11 @@ impl Canvas {
             .draw_pixmap(left, top, part.pixmap.as_ref(), &paint, Transform::identity(), None);
     }
 
+    /// Makes an empty canvas for something that is shown next to this one.
+    pub fn sibling(&self, size: Size) -> Self {
+        Self::new(size, self.scale)
+    }
+
     pub fn scale(&self) -> f32 {
         self.scale
     }
