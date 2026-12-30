@@ -8,6 +8,8 @@ use cosmic_text::{
     Scroll, Selection, Shaping, Wrap,
 };
 
+#[cfg(feature = "reader")]
+use crate::reader::{Caret, ReadableText};
 use crate::{
     Canvas, Color, Point, Rect, TextEngine, TextStyle,
     text::{LINE_HEIGHT_RATIO, faded, solid},
@@ -131,6 +133,31 @@ impl TextArea {
             .editor
             .with_buffer(|buffer| buffer.lines[cursor.line].text()[..cursor.index].chars().count());
         (cursor.line + 1, letters + 1)
+    }
+
+    /// Returns the text around the caret with the caret and the selection.
+    #[cfg(feature = "reader")]
+    pub fn readable(&self) -> ReadableText {
+        // Very long texts are handed over in parts, which change only when the caret goes far.
+        const PART_LINES: usize = 1000;
+        let cursor = self.editor.cursor();
+        let first = (cursor.line / PART_LINES).saturating_sub(1) * PART_LINES;
+        let anchor = self
+            .editor
+            .selection_bounds()
+            .map_or(cursor, |(start, end)| if start == cursor { end } else { start });
+        self.editor.with_buffer(|buffer| {
+            let caret_at = |cursor: Cursor| {
+                let text = buffer.lines.get(cursor.line).map_or("", |line| line.text());
+                Caret::in_line(cursor.line.saturating_sub(first), text, cursor.index)
+            };
+            let part = buffer.lines.iter().skip(first).take(PART_LINES * 3);
+            ReadableText {
+                lines: part.map(|line| line.text().to_owned()).collect(),
+                caret: caret_at(cursor),
+                anchor: caret_at(anchor),
+            }
+        })
     }
 
     pub fn is_changed(&self) -> bool {

@@ -4,6 +4,8 @@ use std::{collections::VecDeque, time::Instant};
 
 pub use smithay_client_toolkit::seat::keyboard::Keysym;
 
+use crate::reader::ReaderRequest;
+
 use super::{
     copied::{Copied, CopiedFiles},
     dragging::Hanging,
@@ -101,6 +103,8 @@ pub enum Event {
         at: Point,
         content: Copied,
     },
+    /// What the user did through a screen reader.
+    Reader(ReaderRequest),
 }
 
 /// Everything the user did since the last drawing.
@@ -113,6 +117,7 @@ pub struct Input {
     pub hanging: Option<Hanging>,
     pub modifiers: Modifiers,
     pub has_focus: bool,
+    pub has_reader: bool,
     /// What the user has typed with an input method so far, which is not part of any text yet.
     pub unfinished_text: String,
     /// The screens of the computer, in the order they were connected.
@@ -130,6 +135,7 @@ impl Input {
             hanging: None,
             modifiers: Modifiers::default(),
             has_focus: false,
+            has_reader: false,
             unfinished_text: String::new(),
             screens: Vec::new(),
             now,
@@ -155,7 +161,7 @@ impl Input {
 pub(super) fn next_step(waiting: &mut VecDeque<Event>) -> Vec<Event> {
     let may_move_keyboard = |event: &Event| match event {
         Event::Key(press) => press.typed().is_none(),
-        Event::Press { .. } | Event::Release { .. } => true,
+        Event::Press { .. } | Event::Release { .. } | Event::Reader(_) => true,
         _ => false,
     };
     let end = waiting.iter().position(may_move_keyboard);

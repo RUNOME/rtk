@@ -82,7 +82,7 @@ use super::{
     typing::Typing,
     ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
 };
-use crate::{Canvas, IconLoader, Point, Rect, Size, TextEngine};
+use crate::{Canvas, IconLoader, Point, Rect, Size, TextEngine, reader::Reader};
 
 /// How often a window is drawn again at once because a click changed it.
 const MAX_PASSES: usize = 3;
@@ -165,6 +165,7 @@ pub struct Backend {
     memory: Memory,
     pub(super) input: Input,
     pub(super) typing: Typing,
+    reader: Reader,
 
     connection: Connection,
     queue: QueueHandle<Self>,
@@ -275,6 +276,8 @@ where
         })
         .map_err(|error| failed("could not wait for the clipboard")(error.error))?;
 
+    let reader_waker = Waker(ping.clone());
+    let reader = Reader::new(move || reader_waker.wake());
     let app = start(Waker(ping)).map_err(failed("the program could not start"))?;
     let first_bytes = (options.size.width * options.size.height) as usize * BYTES_PER_PIXEL as usize;
     let pool = SlotPool::new(first_bytes, &shm).map_err(failed("there is no memory for the window"))?;
@@ -285,6 +288,7 @@ where
         memory: Memory::default(),
         input: Input::new(Instant::now()),
         typing: Typing::new(&globals, &queue),
+        reader,
         connection,
         queue: queue.clone(),
         loop_handle: handle,
@@ -405,6 +409,7 @@ impl Backend {
             return;
         }
         self.needs_drawing = false;
+        self.follow_reader();
         self.follow_fling();
         let canvas = self.draw_content();
         if self.has_finger_left && self.fling.is_none() {
@@ -416,6 +421,14 @@ impl Backend {
         if let Err(error) = self.present(canvas) {
             error!(%error, "Could not show the window");
         }
+    }
+
+    /// Takes over what the user did through a screen reader.
+    fn follow_reader(&mut self) {
+        self.input.has_reader = self.reader.is_active();
+        let requests = self.reader.take_requests();
+        self.input.events.extend(requests.into_iter().map(Event::Reader));
+        self.reader.set_window_focus(self.input.has_focus);
     }
 
     /// Scrolls on after the fingers left.
@@ -466,13 +479,15 @@ impl Backend {
             };
             let mut ui = Ui::new(&mut canvas, tools, &mut self.input, self.state, area);
             self.app.show(&mut ui);
-            let outcome = ui.finish();
+            let mut outcome = ui.finish();
             self.input.events.clear();
             let is_settled = !outcome.is_outdated || passes == MAX_PASSES;
+            let (parts, read_part) = (std::mem::take(&mut outcome.parts), outcome.read_part);
             self.follow(outcome);
             if !is_settled {
                 continue;
             }
+            self.reader.tell(&self.app.title(), parts, read_part);
             passes = 0;
             if waiting.is_empty() && self.input.events.is_empty() {
                 return canvas;

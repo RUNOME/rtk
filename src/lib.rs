@@ -7,6 +7,8 @@ pub mod file_apps;
 pub mod file_types;
 pub mod geometry;
 pub mod icons;
+#[cfg(feature = "reader")]
+pub mod reader;
 pub mod text;
 pub mod text_area;
 pub mod uri;

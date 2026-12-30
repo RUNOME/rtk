@@ -13,7 +13,10 @@ use super::{
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton},
     typing::TypingPlace,
 };
-use crate::{Canvas, Color, IconLoader, Point, Rect, TextEngine, TextStyle};
+use crate::{
+    Canvas, Color, IconLoader, Point, Rect, TextEngine, TextStyle,
+    reader::{Part, PartKind, ReaderRequest},
+};
 
 /// The line that marks text an input method has not finished.
 const UNFINISHED_LINE_HEIGHT: f32 = 1.0;
@@ -107,6 +110,10 @@ pub struct Outcome {
     pub typing: Option<TypingPlace>,
     /// The parts of the window that scroll.
     pub scroll_areas: Vec<Rect>,
+    /// What a screen reader learns of the window, which is empty while none runs.
+    pub parts: Vec<Part>,
+    /// The part a screen reader reads now.
+    pub read_part: Option<u64>,
 }
 
 /// What the pointer does with one control.
@@ -151,6 +158,8 @@ pub struct Ui<'a> {
     pub area: Rect,
     memory: &'a mut Memory,
     outcome: Outcome,
+    /// The name of the next part that is described, which some controls do not know themselves.
+    next_name: Option<String>,
     /// Whether a menu or a question lies over what is drawn now.
     is_covered: bool,
     /// Whether a control under the pointer was found already.
@@ -184,14 +193,79 @@ impl<'a> Ui<'a> {
             area,
             memory: tools.memory,
             outcome: Outcome::default(),
+            next_name: None,
             is_covered: false,
             is_pointer_taken: false,
             visible: area,
         }
     }
 
+    /// Describes a part of the window to people who cannot see it.
+    pub fn describe(&mut self, id: Id, place: Rect, kind: PartKind, name: &str) {
+        self.describe_more(id, place, kind, name, "");
+    }
+
+    /// Describes a part of the window with something less important than its name.
+    pub fn describe_more(&mut self, id: Id, place: Rect, kind: PartKind, name: &str, detail: &str) {
+        let next_name = self.next_name.take();
+        if !self.has_reader() {
+            return;
+        }
+        self.outcome.parts.push(Part {
+            id: id.0,
+            kind,
+            name: next_name.unwrap_or_else(|| name.to_owned()),
+            detail: detail.to_owned(),
+            place,
+        });
+    }
+
+    /// Names the next control, for controls without a text of their own.
+    pub fn name_next(&mut self, name: &str) {
+        if self.has_reader() {
+            self.next_name = Some(name.to_owned());
+        }
+    }
+
+    /// Describes a text that is only read.
+    pub fn describe_text(&mut self, place: Rect, kind: PartKind, text: &str) {
+        if self.input.has_reader && !text.is_empty() {
+            let count = self.outcome.parts.len();
+            // The number keeps equal texts in different places apart.
+            self.describe(Id::new((text, count)), place, kind, text);
+        }
+    }
+
+    /// Returns whether a screen reader runs, without which costly descriptions are left out.
+    pub fn has_reader(&self) -> bool {
+        self.input.has_reader && !self.is_covered
+    }
+
+    /// Lets a screen reader read a part that has no keyboard focus of its own, such as a row chosen with arrow keys.
+    pub fn read(&mut self, id: Id) {
+        if self.has_reader() {
+            self.outcome.read_part = Some(id.0);
+        }
+    }
+
+    /// Returns the value a screen reader asked for, from 0 to 1.
+    pub fn take_wanted_value(&mut self, id: Id) -> Option<f32> {
+        self.take(|event| match event {
+            Event::Reader(ReaderRequest::SetValue(wanted, value)) if *wanted == id.0 => Some(*value),
+            _ => None,
+        })
+    }
+
     /// Reacts to keys no control used and returns what the program asked for.
     pub fn finish(mut self) -> Outcome {
+        while let Some(id) = self.input.take(|event| match event {
+            Event::Reader(ReaderRequest::Focus(id)) => Some(*id),
+            _ => None,
+        }) {
+            self.memory.focused = Some(Id(id));
+            self.memory.is_focus_shown = true;
+            self.refresh();
+        }
         while let Some(is_backward) = self.input.take(|event| match event {
             Event::Key(press) if press.is(Modifiers::NONE, Keysym::Tab) => Some(false),
             Event::Key(press) if press.is(Modifiers::SHIFT, Keysym::ISO_Left_Tab) => Some(true),
@@ -203,6 +277,7 @@ impl<'a> Ui<'a> {
         if self.input.events.iter().any(is_released) {
             self.memory.held = None;
         }
+        self.outcome.read_part = self.outcome.read_part.or(self.memory.focused.map(|id| id.0));
         self.outcome
     }
 
@@ -299,6 +374,7 @@ impl<'a> Ui<'a> {
         }
         if !self.is_covered {
             self.follow_buttons(id, rect, &mut response);
+            self.follow_reader(id, rect, &mut response);
         }
         response.is_held = self.memory.held == Some((id, PointerButton::Left));
         response.is_dragged = response.is_held && self.is_pointer_away();
@@ -367,6 +443,15 @@ impl<'a> Ui<'a> {
             self.memory.held = None;
             response.is_released = true;
             response.is_clicked |= area.contains(at);
+        }
+    }
+
+    /// Lets a screen reader use a control like a click in its middle.
+    fn follow_reader(&mut self, id: Id, rect: Rect, response: &mut Response) {
+        let is_used = |event: &Event| matches!(event, Event::Reader(ReaderRequest::Use(wanted)) if *wanted == id.0);
+        if self.take(|event| is_used(event).then_some(())).is_some() {
+            response.is_clicked = true;
+            response.pressed = Some((rect.center(), 1));
         }
     }
 
@@ -605,6 +690,27 @@ mod tests {
         };
         assert!(!draw(press(INSIDE_TOP)));
         assert!(draw(release(INSIDE_TOP)));
+    }
+
+    #[test]
+    fn a_screen_reader_uses_controls_and_learns_only_what_is_not_covered() {
+        let mut bench = Bench::new();
+        let (used, covered) = (Id::new("used"), Id::new("covered"));
+        let mut draw = |has_reader: bool| {
+            let events = [used, covered].map(|id| Event::Reader(ReaderRequest::Use(id.0)));
+            bench.draw(&events, |ui| {
+                ui.input.has_reader = has_reader;
+                ui.describe(used, TOP, PartKind::Button, "Used");
+                let is_covered_used = ui.covered(true, |ui| {
+                    ui.describe(covered, TOP, PartKind::Button, "Covered");
+                    ui.control(covered, TOP).is_clicked
+                });
+                let parts: Vec<String> = ui.outcome.parts.iter().map(|part| part.name.clone()).collect();
+                (ui.control(used, TOP).is_clicked, is_covered_used, parts)
+            })
+        };
+        assert_eq!(draw(true), (true, false, vec!["Used".to_owned()]));
+        assert_eq!(draw(false).2, Vec::<String>::new());
     }
 
     #[test]
