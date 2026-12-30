@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     env, fs,
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -148,6 +149,43 @@ fn recolor(picture: &mut Pixmap, color: Color) {
     }
 }
 
+/// Folder icons are blue in the usual theme, so they get the rust color of the desktop.
+const TINTED_ICONS: [&str; 5] = [
+    "folder",
+    "inode-directory",
+    "user-bookmarks",
+    "user-desktop",
+    "user-home",
+];
+const BLUE_HUES: Range<f32> = 180.0..260.0;
+const FOLDER_HUE: f32 = 19.0;
+/// How bright the rust color is compared to the blue, which would look like skin otherwise.
+const FOLDER_LIGHTNESS: f32 = 0.72;
+
+fn is_tinted(name: &str) -> bool {
+    TINTED_ICONS.iter().any(|start| {
+        name.strip_prefix(start)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    })
+}
+
+/// Turns the blue parts of a folder into rust ones and leaves the other parts alone.
+fn tint_folder(picture: &mut Pixmap) {
+    for pixel in picture.pixels_mut() {
+        let old = pixel.demultiply();
+        let color = Color::from_channels(old.red(), old.green(), old.blue(), old.alpha());
+        let (hue, saturation, lightness) = color.to_hsl();
+        if saturation > 0.0 && BLUE_HUES.contains(&hue) {
+            let new = Color::from_hsl(FOLDER_HUE, saturation, lightness * FOLDER_LIGHTNESS);
+            *pixel = Color {
+                alpha: color.alpha,
+                ..new
+            }
+            .premultiplied();
+        }
+    }
+}
+
 type IconKey = (String, u32, Option<Color>);
 
 /// Finds icons by name and remembers the pictures.
@@ -211,8 +249,10 @@ impl IconLoader {
             }
         });
         let picture = picture.map(|mut picture| {
-            if let Some(color) = color {
-                recolor(&mut picture, color);
+            match color {
+                Some(color) => recolor(&mut picture, color),
+                None if is_tinted(name) => tint_folder(&mut picture),
+                None => {}
             }
             Rc::new(picture)
         });
@@ -274,6 +314,21 @@ mod tests {
         assert_eq!(best_size(vec![(16, "a"), (48, "b"), (256, "c")], 32), Some("b"));
         assert_eq!(best_size(vec![(16, "a"), (24, "b")], 64), Some("b"));
         assert_eq!(best_size(Vec::<(u32, &str)>::new(), 64), None);
+    }
+
+    #[test]
+    fn only_the_blue_of_folders_turns_into_rust() {
+        assert!(is_tinted("folder") && is_tinted("folder-music") && !is_tinted("folderol"));
+        let pixel = |color: Color| {
+            let mut picture = Pixmap::new(1, 1).expect("the size is valid");
+            picture.pixels_mut()[0] = color.premultiplied();
+            tint_folder(&mut picture);
+            picture.data()[..3].to_vec()
+        };
+        let white = pixel(Color::WHITE);
+        assert_eq!(white, [u8::MAX; 3]);
+        let rust = pixel(Color::from_rgb(0x43_8d_e6));
+        assert!(rust[0] > rust[1] && rust[1] > rust[2]);
     }
 
     #[test]

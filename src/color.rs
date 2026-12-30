@@ -81,6 +81,43 @@ impl Color {
         }
     }
 
+    /// Returns the hue in degrees, the saturation and the lightness, both from 0 to 1.
+    pub fn to_hsl(self) -> (f32, f32, f32) {
+        const DEGREES_PER_PART: f32 = 60.0;
+        let [red, green, blue] =
+            [self.red, self.green, self.blue].map(|channel| f32::from(channel) / f32::from(u8::MAX));
+        let (most, least) = (red.max(green).max(blue), red.min(green).min(blue));
+        let (range, lightness) = (most - least, f32::midpoint(most, least));
+        if range == 0.0 {
+            return (0.0, 0.0, lightness);
+        }
+        let part = if most == red {
+            ((green - blue) / range).rem_euclid(6.0)
+        } else if most == green {
+            (blue - red) / range + 2.0
+        } else {
+            (red - green) / range + 4.0
+        };
+        let saturation = range / (1.0 - (2.0 * lightness - 1.0).abs());
+        (part * DEGREES_PER_PART, saturation, lightness)
+    }
+
+    /// Makes a solid color from a hue in degrees, a saturation and a lightness, both from 0 to 1.
+    pub fn from_hsl(hue: f32, saturation: f32, lightness: f32) -> Self {
+        const DEGREES_PER_PART: f32 = 30.0;
+        const PARTS: f32 = 12.0;
+        const RED_START: f32 = 0.0;
+        const GREEN_START: f32 = 8.0;
+        const BLUE_START: f32 = 4.0;
+        let reach = saturation * lightness.min(1.0 - lightness);
+        let channel = |start: f32| {
+            let part = (start + hue / DEGREES_PER_PART).rem_euclid(PARTS);
+            let level = lightness - reach * (part - 3.0).min(9.0 - part).clamp(-1.0, 1.0);
+            (level * f32::from(u8::MAX)).round() as u8
+        };
+        Self::from_channels(channel(RED_START), channel(GREEN_START), channel(BLUE_START), u8::MAX)
+    }
+
     /// Returns the color with an opacity from 0 to 1.
     pub fn with_opacity(self, opacity: f32) -> Self {
         let alpha = (f32::from(u8::MAX) * opacity.clamp(0.0, 1.0)).round() as u8;
@@ -100,6 +137,15 @@ mod tests {
         assert_eq!(Color::from_hex("0AB9DC"), Some(color));
         for wrong in ["", "#fff", "#12345g", "+12345", "#1234567"] {
             assert_eq!(Color::from_hex(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn hue_and_lightness_lead_back_to_the_color() {
+        for value in [0xc4_54_1a, 0x43_8d_e6, 0xa4_ca_ee, 0x20_80_30, 0x77_77_77] {
+            let color = Color::from_rgb(value);
+            let (hue, saturation, lightness) = color.to_hsl();
+            assert_eq!(Color::from_hsl(hue, saturation, lightness), color);
         }
     }
 

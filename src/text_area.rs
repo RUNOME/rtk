@@ -4,8 +4,8 @@ use std::ops::Range;
 
 pub use cosmic_text::Motion;
 use cosmic_text::{
-    Action, Attrs, Buffer, Change, Color as GlyphColor, Cursor, Edit as _, Editor, LineEnding, Metrics, Scroll,
-    Selection, Shaping, Wrap,
+    Action, Attrs, AttrsList, Buffer, Change, Color as GlyphColor, Cursor, Edit as _, Editor, LineEnding, Metrics,
+    Scroll, Selection, Shaping, Wrap,
 };
 
 use crate::{
@@ -50,6 +50,8 @@ pub struct TextArea {
     undone: Vec<Step>,
     /// How many steps were done when the text was saved, or nothing if no step leads back there.
     saved_at: Option<usize>,
+    /// Counts how often the text changed.
+    revision: u64,
     style: TextStyle,
     scale: f32,
 }
@@ -67,6 +69,7 @@ impl TextArea {
             done: Vec::new(),
             undone: Vec::new(),
             saved_at: Some(0),
+            revision: 0,
             style,
             scale: 1.0,
         }
@@ -87,6 +90,33 @@ impl TextArea {
                 text.push_str(ending.as_str());
             }
             text
+        })
+    }
+
+    /// Returns a number that is different after every change of the text.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Asks for the colored parts of every line from the first to the last, where other text keeps its color.
+    pub fn color_lines(&mut self, engine: &TextEngine, mut parts_of: impl FnMut(&str) -> Vec<(Range<usize>, Color)>) {
+        let plain = Attrs::new().family(engine.family(self.style.font));
+        self.editor.with_buffer_mut(|buffer| {
+            for line in &mut buffer.lines {
+                let mut attributes = AttrsList::new(&plain);
+                for (part, color) in parts_of(line.text()) {
+                    attributes.add_span(part, &plain.clone().color(solid(color)));
+                }
+                line.set_attrs_list(attributes);
+            }
+        });
+    }
+
+    /// Returns the line at the start of the text.
+    pub fn first_text(&self) -> String {
+        self.editor.with_buffer(|buffer| {
+            let first = buffer.lines.first();
+            first.map_or_else(String::new, |line| line.text().to_owned())
         })
     }
 
@@ -136,6 +166,7 @@ impl TextArea {
         let Some(change) = self.editor.finish_change().filter(|change| !change.items.is_empty()) else {
             return;
         };
+        self.revision += 1;
         self.undone.clear();
         // The saved text cannot be reached again once the steps that led to it are gone.
         self.saved_at = self.saved_at.filter(|saved_at| *saved_at <= self.done.len());
@@ -176,6 +207,7 @@ impl TextArea {
     fn apply(&mut self, change: &Change) {
         self.editor.set_selection(Selection::None);
         self.editor.apply_change(change);
+        self.revision += 1;
         // Moving the caret to where it is makes the area show it.
         let cursor = self.editor.cursor();
         self.editor.set_cursor(cursor);
