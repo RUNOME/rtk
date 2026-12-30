@@ -90,7 +90,7 @@ impl Canvas {
         let (left, top) = (pixel(area.x), pixel(area.y));
         let length = |start: i32, end: f32| u32::try_from(pixel(end) - start).unwrap_or_default().max(1);
         let pixmap = Pixmap::new(length(left, area.right()), length(top, area.bottom()));
-        let origin_px = (left + self.origin_px.0, top + self.origin_px.1);
+        let origin_px = (left, top);
         Self {
             pixmap: pixmap.expect("a canvas has a valid size"),
             scale: self.scale,
@@ -309,6 +309,23 @@ mod tests {
 
     fn alpha_at(canvas: &Canvas, x: u32, y: u32) -> u8 {
         canvas.pixmap.pixel(x, y).expect("the pixel is on the canvas").alpha()
+    }
+
+    #[test]
+    fn a_part_of_a_part_lands_in_the_same_place() {
+        const INNER: Rect = Rect::new(20.0, 30.0, 10.0, 10.0);
+        let direct = {
+            let mut canvas = Canvas::new(Size::new(60.0, 60.0), 1.0);
+            canvas.fill(INNER, Color::WHITE);
+            canvas
+        };
+        let mut canvas = Canvas::new(Size::new(60.0, 60.0), 1.0);
+        let mut outer = canvas.part(Rect::new(10.0, 15.0, 40.0, 40.0));
+        let mut inner = outer.part(INNER);
+        inner.fill(Rect::new(0.0, 0.0, 60.0, 60.0), Color::WHITE);
+        outer.draw_part(&inner);
+        canvas.draw_part(&outer);
+        assert!(canvas.pixels() == direct.pixels());
     }
 
     #[test]

@@ -150,7 +150,12 @@ pub struct TextEngine {
     pub(crate) fonts: FontSystem,
     pub(crate) glyphs: SwashCache,
     interface: Family<'static>,
+    /// The usual font whose letters have the same width.
     monospace: Family<'static>,
+    /// The one a program asked for, or nothing for the usual one.
+    wanted_monospace: String,
+    /// The one it asked for, if it is installed.
+    own_monospace: Option<String>,
     shaped: ShapedLines,
 }
 
@@ -178,15 +183,43 @@ impl TextEngine {
             glyphs: SwashCache::new(),
             interface,
             monospace,
+            wanted_monospace: String::new(),
+            own_monospace: None,
             shaped: ShapedLines::default(),
         }
     }
 
-    pub(crate) fn family(&self, font: FontKind) -> Family<'static> {
-        match font {
-            FontKind::Interface => self.interface,
-            FontKind::Monospace => self.monospace,
+    pub(crate) fn family(&self, font: FontKind) -> Family<'_> {
+        match (font, &self.own_monospace) {
+            (FontKind::Interface, _) => self.interface,
+            (FontKind::Monospace, Some(name)) => Family::Name(name),
+            (FontKind::Monospace, None) => self.monospace,
         }
+    }
+
+    /// Uses another font for monospace text, or the usual one for an empty or unknown name.
+    pub fn set_monospace(&mut self, name: &str) {
+        if self.wanted_monospace == name {
+            return;
+        }
+        let is_installed = self.monospace_fonts().iter().any(|installed| installed == name);
+        self.own_monospace = is_installed.then(|| name.to_owned());
+        name.clone_into(&mut self.wanted_monospace);
+        self.shaped = ShapedLines::default();
+    }
+
+    /// Returns the names of the installed fonts whose letters have the same width.
+    pub fn monospace_fonts(&self) -> Vec<String> {
+        let faces = self.fonts.db().faces().filter(|face| face.monospaced);
+        let mut names: Vec<String> = faces
+            .filter_map(|face| face.families.first())
+            .map(|(name, _)| name.clone())
+            // Fonts with only pictures say the same about their letters.
+            .filter(|name| !name.contains("Emoji"))
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup();
+        names
     }
 
     /// Lays out one line, cut with an ellipsis when it is wider than allowed.
@@ -268,7 +301,7 @@ impl TextEngine {
     }
 
     /// Returns which font to use for a text.
-    fn attributes(&self, style: TextStyle) -> Attrs<'static> {
+    fn attributes(&self, style: TextStyle) -> Attrs<'_> {
         let slant = if style.is_italic {
             FontSlant::Italic
         } else {
@@ -375,6 +408,20 @@ mod tests {
         let mut engine = TextEngine::new();
         let style = TextStyle::new(14.0, Color::WHITE);
         assert!(engine.measure("Settings", style).width > engine.measure("Set", style).width);
+    }
+
+    #[test]
+    fn unknown_fonts_are_not_used() {
+        let mut engine = TextEngine::new();
+        let usual = engine.family(FontKind::Monospace) == engine.monospace;
+        engine.set_monospace("No Such Font 123");
+        assert!(usual && engine.family(FontKind::Monospace) == engine.monospace);
+        if let Some(name) = engine.monospace_fonts().first() {
+            engine.set_monospace(name);
+            assert!(engine.family(FontKind::Monospace) == Family::Name(name));
+            engine.set_monospace("");
+            assert!(engine.family(FontKind::Monospace) == engine.monospace);
+        }
     }
 
     #[test]

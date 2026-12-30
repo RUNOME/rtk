@@ -40,12 +40,36 @@ impl Color {
         }
     }
 
+    /// Reads a color written as `#RRGGBB`, where the mark at the start may be missing.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        const DIGITS: usize = 6;
+        const HEX: u32 = 16;
+        let digits = text.trim().trim_start_matches('#');
+        let is_whole = digits.len() == DIGITS && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+        let value = u32::from_str_radix(digits, HEX).ok().filter(|_| is_whole)?;
+        Some(Self::from_rgb(value))
+    }
+
+    /// Writes the color as `#RRGGBB`, without its opacity.
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.red, self.green, self.blue)
+    }
+
+    /// Returns how bright the color looks, from 0 for black to 1 for white.
+    pub fn brightness(self) -> f32 {
+        const RED_SHARE: f32 = 0.2126;
+        const GREEN_SHARE: f32 = 0.7152;
+        const BLUE_SHARE: f32 = 0.0722;
+        let light =
+            f32::from(self.red) * RED_SHARE + f32::from(self.green) * GREEN_SHARE + f32::from(self.blue) * BLUE_SHARE;
+        light / f32::from(u8::MAX)
+    }
+
     /// Returns the color the way pictures store it.
     pub fn premultiplied(self) -> PremultipliedColorU8 {
         ColorU8::from_rgba(self.red, self.green, self.blue, self.alpha).premultiply()
     }
 
-    /// Returns the color with an opacity from 0 to 1.
     /// Returns a color between two, where the share says how much of the other there is.
     pub fn mix(self, other: Self, share: f32) -> Self {
         let between = |own: u8, other: u8| (f32::from(own) + (f32::from(other) - f32::from(own)) * share).round() as u8;
@@ -57,6 +81,7 @@ impl Color {
         }
     }
 
+    /// Returns the color with an opacity from 0 to 1.
     pub fn with_opacity(self, opacity: f32) -> Self {
         let alpha = (f32::from(u8::MAX) * opacity.clamp(0.0, 1.0)).round() as u8;
         Self { alpha, ..self }
@@ -66,6 +91,17 @@ impl Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hexadecimal_colors_come_back_the_same() {
+        let color = Color::from_rgb(0x0a_b9_dc);
+        assert_eq!(color.to_hex(), "#0AB9DC");
+        assert_eq!(Color::from_hex(" #0ab9dc"), Some(color));
+        assert_eq!(Color::from_hex("0AB9DC"), Some(color));
+        for wrong in ["", "#fff", "#12345g", "+12345", "#1234567"] {
+            assert_eq!(Color::from_hex(wrong), None, "{wrong}");
+        }
+    }
 
     #[test]
     fn channels_are_read_in_order() {

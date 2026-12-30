@@ -118,13 +118,27 @@ impl Frame {
             if (corner_px..height_px.saturating_sub(corner_px)).contains(&content_row) {
                 continue;
             }
-            for (column, out) in middle.iter_mut().enumerate().filter(|(_, out)| out[3] < u8::MAX) {
+            let corner_columns = (0..corner_px).chain(width_px.saturating_sub(corner_px)..width_px);
+            for column in corner_columns {
+                let out = &mut middle[column];
                 let below = f32::from(shadow.alpha(margin_px + column, row));
-                let free = 1.0 - f32::from(out[3]) / f32::from(u8::MAX);
+                let free = 1.0 - round_coverage((column, content_row), (width_px, height_px), corner_px as f32);
                 out[3] = out[3].saturating_add((below * free) as u8);
             }
         }
     }
+}
+
+/// Returns how much of a pixel lies inside a rectangle with round corners, from 0 to 1.
+fn round_coverage((column, row): (usize, usize), (width_px, height_px): (usize, usize), radius_px: f32) -> f32 {
+    const PIXEL_MIDDLE: f32 = 0.5;
+    let into_corner = |position: usize, length_px: usize| {
+        let from_start = position as f32 + PIXEL_MIDDLE;
+        let from_edge = from_start.min(length_px as f32 - from_start);
+        (radius_px - from_edge).max(0.0)
+    };
+    let distance = into_corner(column, width_px).hypot(into_corner(row, height_px));
+    (radius_px - distance + PIXEL_MIDDLE).clamp(0.0, 1.0)
 }
 
 /// Keeps the shadow, which only changes when the window gets another size.
