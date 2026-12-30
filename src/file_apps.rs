@@ -61,7 +61,8 @@ pub struct FileApps {
     choices: Vec<Choices>,
 }
 
-fn config_folder() -> Option<PathBuf> {
+/// Returns the folder for what the user chose in programs.
+pub fn config_home() -> Option<PathBuf> {
     let from_home = || env::home_dir().map(|home| home.join(".config"));
     env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(from_home)
 }
@@ -69,7 +70,7 @@ fn config_folder() -> Option<PathBuf> {
 /// Returns the files that can hold choices, the most important one first.
 fn choice_files() -> Vec<PathBuf> {
     let shared = env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into());
-    let folders = config_folder()
+    let folders = config_home()
         .into_iter()
         .chain(env::split_paths(&shared))
         .chain(data_folders().into_iter().map(|folder| folder.join("applications")));
@@ -133,7 +134,7 @@ impl FileApps {
 
 /// Makes an application the usual one for some kinds of files.
 pub fn choose(kinds: &[&str], app_id: &str) -> io::Result<()> {
-    let folder = config_folder().ok_or_else(|| io::Error::other("there is no home folder"))?;
+    let folder = config_home().ok_or_else(|| io::Error::other("there is no home folder"))?;
     fs::create_dir_all(&folder)?;
     let file = folder.join(LIST_FILE);
     let text = match fs::read_to_string(&file) {
