@@ -46,45 +46,70 @@ pub struct App {
     keywords: String,
     /// The name its windows report when it differs from the file name.
     window_class: Option<String>,
+    /// What the application offers without being open, such as a private window.
+    pub actions: Vec<AppAction>,
+}
+
+/// One more way to start an application.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppAction {
+    pub id: String,
+    pub name: String,
+    command: Vec<String>,
+}
+
+impl AppAction {
+    pub fn command(&self) -> Vec<String> {
+        without_files(&self.command)
+    }
+}
+
+/// Returns the words of a command that starts without a file.
+fn without_files(command: &[String]) -> Vec<String> {
+    let words = fill(command, &[]).into_iter();
+    words.map(|word| word.to_string_lossy().into_owned()).collect()
+}
+
+/// Puts files into the placeholders of a command, or at its end when it has none.
+fn fill(command: &[String], files: &[PathBuf]) -> Vec<OsString> {
+    let paths = || files.iter().map(|file| file.clone().into_os_string());
+    let mut words = Vec::new();
+    for word in command {
+        match word.as_str() {
+            "%F" | "%f" => words.extend(paths()),
+            "%U" | "%u" => words.extend(files.iter().map(|file| OsString::from(file_uri(file)))),
+            _ => {
+                let filled = fill_word(word, files.first());
+                // A placeholder that stands for nothing leaves no empty word behind.
+                if !filled.is_empty() || !word.starts_with('%') {
+                    words.push(filled);
+                }
+            }
+        }
+    }
+    let has_place = |word: &String| FILE_PLACEHOLDERS.iter().any(|placeholder| word.contains(placeholder));
+    if !command.iter().any(has_place) {
+        words.extend(paths());
+    }
+    words
 }
 
 impl App {
     /// Returns the command that starts it without a file.
     pub fn command(&self) -> Vec<String> {
-        let words = self.fill(&[]).into_iter();
-        words.map(|word| word.to_string_lossy().into_owned()).collect()
+        without_files(&self.command)
     }
 
     /// Returns the commands that open files, one for each file if it cannot take several.
     pub fn commands_for(&self, files: &[PathBuf]) -> Vec<Vec<OsString>> {
         let takes_several = self.command.iter().any(|word| word == "%F" || word == "%U");
         if takes_several {
-            return vec![self.fill(files)];
+            return vec![fill(&self.command, files)];
         }
-        files.iter().map(|file| self.fill(std::slice::from_ref(file))).collect()
-    }
-
-    fn fill(&self, files: &[PathBuf]) -> Vec<OsString> {
-        let paths = || files.iter().map(|file| file.clone().into_os_string());
-        let mut words = Vec::new();
-        for word in &self.command {
-            match word.as_str() {
-                "%F" | "%f" => words.extend(paths()),
-                "%U" | "%u" => words.extend(files.iter().map(|file| OsString::from(file_uri(file)))),
-                _ => {
-                    let filled = fill_word(word, files.first());
-                    // A placeholder that stands for nothing leaves no empty word behind.
-                    if !filled.is_empty() || !word.starts_with('%') {
-                        words.push(filled);
-                    }
-                }
-            }
-        }
-        let has_place = |word: &String| FILE_PLACEHOLDERS.iter().any(|placeholder| word.contains(placeholder));
-        if !self.command.iter().any(has_place) {
-            words.extend(paths());
-        }
-        words
+        files
+            .iter()
+            .map(|file| fill(&self.command, std::slice::from_ref(file)))
+            .collect()
     }
 }
 
@@ -108,7 +133,7 @@ fn fill_word(word: &str, file: Option<&PathBuf>) -> OsString {
 }
 
 /// Splits a command line into words.
-fn split_command(line: &str) -> Vec<String> {
+pub fn split_command(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let (mut is_quoted, mut has_word) = (false, false);
@@ -138,7 +163,8 @@ fn split_command(line: &str) -> Vec<String> {
     words
 }
 
-fn is_in_path(program: &str) -> bool {
+/// Returns whether a program can be started by its name.
+pub fn is_in_path(program: &str) -> bool {
     if program.contains('/') {
         return Path::new(program).exists();
     }
@@ -151,25 +177,50 @@ pub(crate) fn list(value: Option<&str>) -> Vec<String> {
     parts.map(str::to_owned).collect()
 }
 
-/// Reads a desktop entry, or returns None when it cannot be started.
-fn parse_entry(id: &str, text: &str, languages: &[String]) -> Option<App> {
-    let lines = text
-        .lines()
-        .skip_while(|line| line.trim() != "[Desktop Entry]")
-        .skip(1)
-        .take_while(|line| !line.starts_with('['));
-    let pairs: Vec<(&str, &str)> = lines
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| line.split_once('='))
-        .map(|(key, value)| (key.trim(), value.trim()))
-        .collect();
-    let plain = |wanted: &str| pairs.iter().find(|(key, _)| *key == wanted).map(|(_, value)| *value);
-    let translated = |wanted: &str| {
+/// The lines of one part of a desktop entry.
+struct Group<'a>(Vec<(&'a str, &'a str)>);
+
+impl<'a> Group<'a> {
+    fn find(text: &'a str, title: &str) -> Self {
+        let lines = text
+            .lines()
+            .skip_while(|line| line.trim() != title)
+            .skip(1)
+            .take_while(|line| !line.starts_with('['));
+        Self(
+            lines
+                .filter(|line| !line.starts_with('#'))
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.trim(), value.trim()))
+                .collect(),
+        )
+    }
+
+    fn plain(&self, wanted: &str) -> Option<&'a str> {
+        self.0.iter().find(|(key, _)| *key == wanted).map(|(_, value)| *value)
+    }
+
+    fn translated(&self, wanted: &str, languages: &[String]) -> Option<&'a str> {
         languages
             .iter()
-            .find_map(|language| plain(&format!("{wanted}[{language}]")))
-            .or_else(|| plain(wanted))
-    };
+            .find_map(|language| self.plain(&format!("{wanted}[{language}]")))
+            .or_else(|| self.plain(wanted))
+    }
+}
+
+/// Reads one action of a desktop entry, or returns None when it cannot be started.
+fn parse_action(id: String, text: &str, languages: &[String]) -> Option<AppAction> {
+    let group = Group::find(text, &format!("[Desktop Action {id}]"));
+    let command = split_command(group.plain("Exec")?);
+    let name = group.translated("Name", languages)?.to_owned();
+    (!command.is_empty()).then_some(AppAction { id, name, command })
+}
+
+/// Reads a desktop entry, or returns None when it cannot be started.
+fn parse_entry(id: &str, text: &str, languages: &[String]) -> Option<App> {
+    let entry = Group::find(text, "[Desktop Entry]");
+    let plain = |wanted: &str| entry.plain(wanted);
+    let translated = |wanted: &str| entry.translated(wanted, languages);
     let is_true = |key: &str| plain(key) == Some("true");
     let names_us =
         |key: &str| plain(key).map(|desktops| desktops.split(';').any(|desktop| DESKTOP_NAMES.contains(&desktop)));
@@ -199,6 +250,10 @@ fn parse_entry(id: &str, text: &str, languages: &[String]) -> Option<App> {
         is_input_method: id == FCITX || is_true(INPUT_METHOD_KEY),
         keywords: keywords.join(" ").to_lowercase(),
         window_class: plain("StartupWMClass").map(str::to_owned),
+        actions: list(plain("Actions"))
+            .into_iter()
+            .filter_map(|id| parse_action(id, text, languages))
+            .collect(),
     })
 }
 
@@ -392,6 +447,16 @@ mod tests {
             keywords: keywords.to_owned(),
             ..App::default()
         }
+    }
+
+    #[test]
+    fn actions_have_their_own_name_and_command() {
+        let text = "[Desktop Entry]\nType=Application\nName=Web\nExec=web %u\nActions=private;gone;\n\
+            [Desktop Action private]\nName=New Private Window\nName[de]=Privat\nExec=web --private %u\n";
+        let app = parse_entry("web", text, &["de".to_owned()]).expect("the entry is whole");
+        assert_eq!(app.actions.len(), 1);
+        assert_eq!(app.actions[0].name, "Privat");
+        assert_eq!(app.actions[0].command(), ["web", "--private"]);
     }
 
     #[test]
