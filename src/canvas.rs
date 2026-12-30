@@ -108,6 +108,14 @@ impl Canvas {
             .draw_pixmap(left, top, part.pixmap.as_ref(), &paint, Transform::identity(), None);
     }
 
+    /// Draws something of which only a rounded area stays.
+    pub fn draw_rounded(&mut self, area: Rect, radius: f32, draw: impl FnOnce(&mut Self)) {
+        let mut part = self.part(area);
+        draw(&mut part);
+        part.clip_corners(radius);
+        self.draw_part(&part);
+    }
+
     /// Makes an empty canvas for something that is shown next to this one.
     pub fn sibling(&self, size: Size) -> Self {
         Self::new(size, self.scale)
@@ -249,8 +257,8 @@ impl Canvas {
     /// Removes everything outside rounded corners.
     pub fn clip_corners(&mut self, radius: f32) {
         let whole = Rect::new(
-            0.0,
-            0.0,
+            -self.fit.tx / self.fit.sx,
+            -self.fit.ty / self.fit.sy,
             self.pixmap.width() as f32 / self.fit.sx,
             self.pixmap.height() as f32 / self.fit.sy,
         );

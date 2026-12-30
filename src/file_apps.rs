@@ -113,9 +113,11 @@ impl FileApps {
             let chosen = [all_ids(|file| &file.defaults), all_ids(|file| &file.added)].concat();
             let chosen: Vec<usize> = chosen.into_iter().filter_map(|id| self.apps.position(id)).collect();
             let all = self.apps.apps().iter().enumerate();
-            let declared = all
+            let mut declared: Vec<usize> = all
                 .filter(|(_, app)| app.file_types.contains(&kind) && !removed.contains(&&app.id))
-                .map(|(index, _)| index);
+                .map(|(index, _)| index)
+                .collect();
+            declared.sort_by_key(|index| self.apps.apps()[*index].is_for_making());
             for index in chosen.into_iter().chain(declared) {
                 if !found.contains(&index) {
                     found.push(index);

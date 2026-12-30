@@ -97,6 +97,14 @@ fn fill(command: &[String], files: &[PathBuf]) -> Vec<OsString> {
 }
 
 impl App {
+    /// Returns whether it is for making things, so that something simpler should show them.
+    pub fn is_for_making(&self) -> bool {
+        const MAKING: [&str; 5] = ["AudioVideoEditing", "Development", "IDE", "Recorder", "2DGraphics"];
+        self.categories
+            .iter()
+            .any(|category| MAKING.contains(&category.as_str()))
+    }
+
     /// Describes an application that has no entry file and cannot be started.
     pub fn named(id: impl Into<String>, name: impl Into<String>) -> Self {
         Self {

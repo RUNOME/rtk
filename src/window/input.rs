@@ -108,6 +108,8 @@ pub enum Event {
 pub struct Input {
     /// Nothing while the pointer is outside the window.
     pub pointer: Option<Point>,
+    /// Whether a finger moves the content, so that nothing under it lights up.
+    pub is_finger_scrolling: bool,
     pub hanging: Option<Hanging>,
     pub modifiers: Modifiers,
     pub has_focus: bool,
@@ -124,6 +126,7 @@ impl Input {
     pub fn new(now: Instant) -> Self {
         Self {
             pointer: None,
+            is_finger_scrolling: false,
             hanging: None,
             modifiers: Modifiers::default(),
             has_focus: false,

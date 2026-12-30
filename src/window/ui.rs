@@ -103,6 +103,8 @@ pub struct Outcome {
     pub accepted: Option<DropKind>,
     /// Where text is typed now, or nothing where no input method may see the keys.
     pub typing: Option<TypingPlace>,
+    /// The parts of the window that scroll.
+    pub scroll_areas: Vec<Rect>,
 }
 
 /// What the pointer does with one control.
@@ -273,6 +275,12 @@ impl<'a> Ui<'a> {
         result
     }
 
+    /// Returns whether any part of an area can be seen now.
+    pub fn is_visible(&self, area: Rect) -> bool {
+        let shown = area.intersection(&self.visible);
+        shown.width > 0.0 && shown.height > 0.0
+    }
+
     /// Returns the pointer if it is over an area nothing else covers.
     pub fn pointer_in(&self, rect: Rect) -> Option<Point> {
         let is_inside = |point: &Point| rect.contains(*point) && self.visible.contains(*point);
@@ -285,7 +293,7 @@ impl<'a> Ui<'a> {
         let is_other_held = self.memory.held.is_some_and(|(held, _)| held != id);
         if self.pointer_in(rect).is_some() && !self.is_pointer_taken && !is_other_held {
             self.is_pointer_taken = true;
-            response.is_hovered = true;
+            response.is_hovered = !self.input.is_finger_scrolling;
         }
         if !self.is_covered {
             self.follow_buttons(id, rect, &mut response);
@@ -429,6 +437,9 @@ impl<'a> Ui<'a> {
 
     /// Takes the scrolling over an area.
     pub fn take_scroll(&mut self, rect: Rect) -> Option<Point> {
+        if !self.is_covered {
+            self.outcome.scroll_areas.push(rect.intersection(&self.visible));
+        }
         self.pointer_in(rect)?;
         let mut total: Option<Point> = None;
         while let Some(step) = self.input.take(|event| match event {

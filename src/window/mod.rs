@@ -4,9 +4,11 @@ mod backend;
 mod clipboard;
 mod copied;
 mod dragging;
+mod fling;
 mod frame;
 mod input;
 mod screens;
+mod touch;
 mod typing;
 mod ui;
 

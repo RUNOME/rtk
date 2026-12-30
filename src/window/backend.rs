@@ -32,7 +32,7 @@ use smithay_client_toolkit::{
             protocol::{
                 wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_data_source::WlDataSource,
                 wl_keyboard::WlKeyboard, wl_output, wl_pointer::WlPointer, wl_seat::WlSeat, wl_shm,
-                wl_surface::WlSurface,
+                wl_surface::WlSurface, wl_touch::WlTouch,
             },
         },
         protocols::wp::{
@@ -70,9 +70,11 @@ use super::{
     clipboard::{Arrival, Clipboard},
     copied::{Copied, FILE_TYPES, TEXT_TYPES},
     dragging::{DragPicture, Dragged},
+    fling::{Fling, SpeedMeter},
     frame::{Frame, ShadowCache, edge_cursor},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton, next_step},
     screens::Screen,
+    touch::Finger,
     typing::Typing,
     ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
 };
@@ -88,6 +90,8 @@ const PIXELS_PER_WHEEL_STEP: f32 = 60.0;
 const WHEEL_UNITS_PER_STEP: f32 = 120.0;
 const FRACTIONAL_SCALE_UNITS: f32 = 120.0;
 const BYTES_PER_PIXEL: i32 = 4;
+/// The code of the left mouse button in the Linux input system.
+const BUTTON_LEFT: u32 = 0x110;
 const START_TOKEN: &str = "XDG_ACTIVATION_TOKEN";
 
 #[derive(Debug)]
@@ -147,7 +151,6 @@ struct LastPress {
 
 struct Pointer {
     themed: ThemedPointer,
-    seat: WlSeat,
     cursor: Option<CursorIcon>,
 }
 
@@ -161,7 +164,7 @@ pub struct Backend {
 
     connection: Connection,
     queue: QueueHandle<Self>,
-    loop_handle: LoopHandle<'static, Self>,
+    pub(super) loop_handle: LoopHandle<'static, Self>,
     registry: RegistryState,
     seats: SeatState,
     outputs: OutputState,
@@ -173,12 +176,23 @@ pub struct Backend {
     shadow: ShadowCache,
     /// The last picture the desktop got.
     shown: Option<(Frame, Canvas)>,
-    window: Window,
+    pub(super) window: Window,
     viewporter: Option<WpViewporter>,
     viewport: Option<WpViewport>,
 
     keyboard: Option<WlKeyboard>,
     pointer: Option<Pointer>,
+    touchscreen: Option<WlTouch>,
+    /// The seat of the devices, which moving and resizing must name.
+    seat: Option<WlSeat>,
+    /// The finger that uses the window.
+    pub(super) finger: Option<Finger>,
+    /// Whether nothing points at the window any more once the finger's last event is drawn.
+    pub(super) has_finger_left: bool,
+    /// The parts of the window that scrolled in the last picture.
+    pub(super) scroll_areas: Vec<Rect>,
+    pub(super) speed: SpeedMeter,
+    fling: Option<Fling>,
     last_press: Option<LastPress>,
     /// Buttons held down now, during which the window hears of the pointer everywhere.
     held_buttons: u32,
@@ -282,6 +296,13 @@ where
         viewport,
         keyboard: None,
         pointer: None,
+        touchscreen: None,
+        seat: None,
+        finger: None,
+        has_finger_left: false,
+        scroll_areas: Vec::new(),
+        speed: SpeedMeter::default(),
+        fling: None,
         last_press: None,
         held_buttons: 0,
         last_serial: 0,
@@ -316,12 +337,10 @@ where
 }
 
 fn button_from_code(code: u32) -> Option<PointerButton> {
-    /// Codes of the Linux input system.
-    const LEFT: u32 = 0x110;
     const RIGHT: u32 = 0x111;
     const MIDDLE: u32 = 0x112;
     match code {
-        LEFT => Some(PointerButton::Left),
+        BUTTON_LEFT => Some(PointerButton::Left),
         RIGHT => Some(PointerButton::Right),
         MIDDLE => Some(PointerButton::Middle),
         _ => None,
@@ -347,7 +366,7 @@ impl Backend {
         }
     }
 
-    fn window_frame(&self) -> Frame {
+    pub(super) fn window_frame(&self) -> Frame {
         Frame::new(self.size, self.state.is_floating())
     }
 
@@ -377,10 +396,41 @@ impl Backend {
             return;
         }
         self.needs_drawing = false;
+        self.follow_fling();
         let canvas = self.draw_content();
+        if self.has_finger_left && self.fling.is_none() {
+            self.has_finger_left = false;
+            self.input.is_finger_scrolling = false;
+            self.input.pointer = None;
+            self.needs_drawing = true;
+        }
         if let Err(error) = self.present(canvas) {
             error!(%error, "Could not show the window");
         }
+    }
+
+    /// Scrolls on after the fingers left.
+    fn follow_fling(&mut self) {
+        let Some(fling) = &mut self.fling else {
+            return;
+        };
+        match fling.step(Instant::now()) {
+            Some(step) => self.push(Event::Scroll { x: step.x, y: step.y }),
+            None => self.fling = None,
+        }
+    }
+
+    pub(super) fn start_fling(&mut self) {
+        self.fling = self.speed.fling(Instant::now());
+        self.needs_drawing |= self.fling.is_some();
+    }
+
+    pub(super) fn stop_fling(&mut self) {
+        self.fling = None;
+    }
+
+    pub(super) fn memory_let_go(&mut self) {
+        self.memory.let_go();
     }
 
     /// Lets the program draw until the picture shows everything that changed.
@@ -430,6 +480,7 @@ impl Backend {
 
     /// Does what the program asked for.
     fn follow(&mut self, outcome: Outcome) {
+        self.scroll_areas = outcome.scroll_areas;
         self.redraw_at = outcome.redraw_after.map(|time| self.input.now + time);
         let is_inside = self.input.pointer.is_some();
         if is_inside {
@@ -449,7 +500,7 @@ impl Backend {
     }
 
     fn do_request(&mut self, request: Request) {
-        let seat = self.pointer.as_ref().map(|pointer| pointer.seat.clone());
+        let seat = self.seat.clone();
         match request {
             Request::Move => {
                 if let Some(seat) = seat {
@@ -533,6 +584,8 @@ impl Backend {
                 let Some((first, last)) = content.changed_rows(shown) else {
                     // The desktop still waits for an answer when only the state of the window changed.
                     self.window.commit();
+                    // The end of the content is reached when scrolling changes nothing.
+                    self.stop_fling();
                     return Ok(());
                 };
                 (margin_px + first as i32, (last - first + 1) as i32)
@@ -566,7 +619,28 @@ impl Backend {
         Ok(())
     }
 
+    /// Presses the left button where a finger is.
+    pub(super) fn press_left(&mut self, at: Point) {
+        self.press(BUTTON_LEFT, at);
+    }
+
+    /// Remembers the number of a press, which some requests must name.
+    pub(super) fn note_press(&mut self, serial: u32) {
+        self.last_serial = serial;
+        self.press_serial = serial;
+    }
+
+    /// Starts to resize the window when a finger is at its edge.
+    pub(super) fn resize_from(&mut self, at: Point, serial: u32) -> bool {
+        let Some((edge, seat)) = self.window_frame().edge_at(at).zip(self.seat.as_ref()) else {
+            return false;
+        };
+        self.window.resize(seat, serial, edge);
+        true
+    }
+
     fn press(&mut self, code: u32, at: Point) {
+        self.stop_fling();
         let now = Instant::now();
         let clicks = match &self.last_press {
             Some(last)
@@ -607,15 +681,14 @@ impl Backend {
                 }
             }
             PointerEventKind::Leave { .. } => {
+                self.stop_fling();
                 self.held_buttons = 0;
                 self.input.pointer = None;
                 self.needs_drawing = true;
             }
             PointerEventKind::Press { button, serial, .. } => {
-                self.last_serial = serial;
-                self.press_serial = serial;
-                let seat = self.pointer.as_ref().map(|pointer| pointer.seat.clone());
-                match (edge, seat) {
+                self.note_press(serial);
+                match (edge, self.seat.clone()) {
                     (Some(edge), Some(seat)) if button_from_code(button) == Some(PointerButton::Left) => {
                         self.window.resize(&seat, serial, edge);
                     }
@@ -636,6 +709,18 @@ impl Backend {
                 horizontal, vertical, ..
             } => {
                 let (x, y) = (scroll_length(&horizontal), scroll_length(&vertical));
+                let is_wheel = [&horizontal, &vertical]
+                    .iter()
+                    .any(|axis| axis.value120 != 0 || axis.discrete != 0);
+                if is_wheel {
+                    self.stop_fling();
+                    self.speed.clear();
+                } else if x != 0.0 || y != 0.0 {
+                    self.stop_fling();
+                    self.speed.note(Point::new(x, y), Instant::now());
+                } else if horizontal.stop || vertical.stop {
+                    self.start_fling();
+                }
                 if x != 0.0 || y != 0.0 {
                     self.push(Event::Scroll { x, y });
                 }
@@ -644,6 +729,7 @@ impl Backend {
     }
 
     fn press_key(&mut self, event: KeyEvent) {
+        self.stop_fling();
         self.push(Event::Key(KeyPress {
             key: event.keysym,
             text: event.utf8,
@@ -725,6 +811,13 @@ impl SeatHandler for Backend {
     fn new_capability(&mut self, _: &Connection, queue: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
         self.clipboard.follow_seat(&seat, queue);
         self.typing.follow_seat(&seat, queue);
+        self.seat = Some(seat.clone());
+        if capability == Capability::Touch && self.touchscreen.is_none() {
+            match self.seats.get_touch(queue, &seat) {
+                Ok(touchscreen) => self.touchscreen = Some(touchscreen),
+                Err(error) => error!(%error, "The touchscreen does not work"),
+            }
+        }
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             let on_repeat = Box::new(|backend: &mut Self, _: &WlKeyboard, event| backend.press_key(event));
             let handle = self.loop_handle.clone();
@@ -744,11 +837,7 @@ impl SeatHandler for Backend {
                 .get_pointer_with_theme::<_, ()>(queue, &seat, self.shm.wl_shm(), surface, theme)
             {
                 Ok(themed) => {
-                    self.pointer = Some(Pointer {
-                        themed,
-                        seat,
-                        cursor: None,
-                    });
+                    self.pointer = Some(Pointer { themed, cursor: None });
                 }
                 Err(error) => error!(%error, "The pointer does not work"),
             }
@@ -763,6 +852,11 @@ impl SeatHandler for Backend {
                 }
             }
             Capability::Pointer => self.pointer = None,
+            Capability::Touch => {
+                if let Some(touchscreen) = self.touchscreen.take() {
+                    touchscreen.release();
+                }
+            }
             _ => {}
         }
     }
