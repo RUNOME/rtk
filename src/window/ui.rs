@@ -131,6 +131,8 @@ pub struct Response {
 pub struct DropResponse {
     /// Whether something that fits hangs over it.
     pub is_over: bool,
+    /// Where the pointer is while something hangs over it or is dropped.
+    pub at: Option<Point>,
     pub dropped: Option<Copied>,
 }
 
@@ -314,13 +316,18 @@ impl<'a> Ui<'a> {
         {
             self.outcome.accepted = kinds.iter().copied().find(|kind| hanging.has(*kind));
             response.is_over = self.outcome.accepted.is_some();
+            response.at = response.is_over.then_some(hanging.at);
         }
-        response.dropped = self.input.take(|event| match event {
+        let dropped = self.input.take(|event| match event {
             Event::Dropped { at, content } if area.contains(*at) && kinds.iter().any(|kind| kind.fits(content)) => {
-                Some(content.clone())
+                Some((*at, content.clone()))
             }
             _ => None,
         });
+        if let Some((at, content)) = dropped {
+            response.at = Some(at);
+            response.dropped = Some(content);
+        }
         response
     }
 
