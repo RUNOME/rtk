@@ -11,16 +11,16 @@ use std::{
 
 use crate::{icons::data_folders, uri::file_uri};
 
-pub(crate) const DESKTOP_NAMES: &[&str] = &["RNOME", "GNOME"];
+pub(crate) const DESKTOP_NAMES: &[&str] = &["RUNOME", "GNOME"];
 /// An input method that is known to work here, although its entry does not say so.
 const FCITX: &str = "fcitx5-wayland-launcher";
 /// Says that an input method uses version 2 of the protocol, unlike the ones made only for KDE.
-const INPUT_METHOD_KEY: &str = "X-RNOME-InputMethod";
+const INPUT_METHOD_KEY: &str = "X-RUNOME-InputMethod";
 const FALLBACK_ICON: &str = "application-x-executable";
 const FILE_PLACEHOLDERS: [&str; 4] = ["%f", "%F", "%u", "%U"];
 /// Terminals to run text programs in, with the option that comes before the command.
 const TERMINALS: &[(&str, &str)] = &[
-    ("rnome-console", "--"),
+    ("runome-console", "--"),
     ("kgx", "--"),
     ("foot", "--"),
     ("alacritty", "-e"),
@@ -420,7 +420,7 @@ mod tests {
             parse_entry(id, &text, &[]).is_some_and(|app| app.is_input_method)
         };
         assert!(is_offered(FCITX, ""));
-        assert!(is_offered("other", "X-RNOME-InputMethod=true"));
+        assert!(is_offered("other", "X-RUNOME-InputMethod=true"));
         assert!(!is_offered("other", "X-KDE-Wayland-VirtualKeyboard=true"));
     }
 

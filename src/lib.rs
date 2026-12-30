@@ -1,4 +1,4 @@
-//! Drawing, text and icons for RNOME.
+//! Drawing, text and icons for RUNOME.
 
 pub mod apps;
 pub mod canvas;
