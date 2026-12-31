@@ -126,6 +126,24 @@ pub fn forget_older(oldest: Timestamp) -> io::Result<()> {
     if kept == text { Ok(()) } else { write(&list, &kept) }
 }
 
+/// Returns a list without the files that a program wrote into it.
+fn without_program(text: &str, program: &str) -> String {
+    let mark = format!("<bookmark:application name=\"{}\"", escape(program));
+    let of_program: Vec<&str> = entries(text).filter(|entry| entry.contains(&mark)).collect();
+    of_program
+        .into_iter()
+        .fold(text.to_owned(), |text, entry| text.replace(entry, ""))
+}
+
+/// Forgets the files that were opened with a program.
+pub fn forget_program(program: &str) -> io::Result<()> {
+    let Some(list) = recent_list() else {
+        return Ok(());
+    };
+    let text = read(Some(list.clone()))?;
+    write(&list, &without_program(&text, program))
+}
+
 /// Puts files at the end of a list and removes what was written about them and the oldest ones.
 fn with_files(text: &str, files: &[PathBuf], program: &str, types: &FileTypes, now: Timestamp) -> String {
     let addresses: Vec<String> = files.iter().map(|file| escape(&file_uri(file))).collect();
@@ -185,6 +203,16 @@ mod tests {
         assert_eq!(recent_in(&text), [first, second]);
         assert_eq!(entries(&text).count(), 2);
         assert!(text.ends_with("</bookmark>\n</xbel>\n"));
+    }
+
+    #[test]
+    fn a_program_forgets_only_its_own_files() {
+        let types = FileTypes::load();
+        let (own, other) = (PathBuf::from("/own"), PathBuf::from("/other"));
+        let text = with_files("", std::slice::from_ref(&own), "editor", &types, Timestamp::now());
+        let text = with_files(&text, std::slice::from_ref(&other), "files", &types, Timestamp::now());
+        assert_eq!(recent_in(&without_program(&text, "editor")), [other]);
+        assert_eq!(recent_in(&without_program(&text, "edit")).len(), 2);
     }
 
     #[test]

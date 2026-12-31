@@ -301,7 +301,7 @@ impl TextEngine {
     }
 
     /// Returns which font to use for a text.
-    fn attributes(&self, style: TextStyle) -> Attrs<'_> {
+    pub(crate) fn attributes(&self, style: TextStyle) -> Attrs<'_> {
         let slant = if style.is_italic {
             FontSlant::Italic
         } else {

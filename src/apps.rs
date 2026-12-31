@@ -474,6 +474,10 @@ impl AppSystem {
 /// Starts a program that lives on after the window closes.
 pub fn start(command: &mut Command) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
+    #[cfg(feature = "window")]
+    if let Some(token) = crate::window::start_token::new_token() {
+        command.env(crate::window::start_token::START_TOKEN, token);
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

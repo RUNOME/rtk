@@ -1,5 +1,7 @@
 //! Text of many lines that can be edited.
 
+mod indentation;
+
 use std::ops::Range;
 
 pub use cosmic_text::Motion;
@@ -8,6 +10,7 @@ use cosmic_text::{
     Scroll, Selection, Shaping, Wrap,
 };
 
+pub use self::indentation::Indentation;
 #[cfg(feature = "reader")]
 use crate::reader::{Caret, ReadableText};
 use crate::{
@@ -80,6 +83,7 @@ pub struct TextArea {
     saved_at: Option<usize>,
     /// Counts how often the text changed.
     revision: u64,
+    indentation: Indentation,
     style: TextStyle,
     scale: f32,
 }
@@ -93,6 +97,7 @@ impl TextArea {
         let mut editor = Editor::new(buffer);
         editor.set_auto_indent(true);
         Self {
+            indentation: Indentation::default(),
             editor,
             done: Vec::new(),
             undone: Vec::new(),
@@ -161,6 +166,39 @@ impl TextArea {
         (cursor.line + 1, letters + 1)
     }
 
+    /// Returns the line of the caret and its place in the line in bytes, both counted from 0.
+    pub fn caret(&self) -> (usize, usize) {
+        let cursor = self.editor.cursor();
+        (cursor.line, cursor.index)
+    }
+
+    /// Puts the caret at a place in bytes, or at the nearest one that exists.
+    pub fn place_caret(&mut self, line: usize, index: usize) {
+        let line = line.min(self.line_count().saturating_sub(1));
+        let index = self.editor.with_buffer(|buffer| {
+            let text = buffer.lines[line].text();
+            text.floor_char_boundary(index)
+        });
+        self.close_step();
+        self.editor.set_selection(Selection::None);
+        self.editor.set_cursor(Cursor::new(line, index));
+    }
+
+    /// Hands over the text of some lines with the parts that have a color of their own.
+    pub fn read_lines(&self, lines: Range<usize>, mut read: impl FnMut(usize, &str, &[(Range<usize>, Color)])) {
+        self.editor.with_buffer(|buffer| {
+            let wanted = buffer.lines.iter().enumerate().take(lines.end).skip(lines.start);
+            for (index, line) in wanted {
+                let parts: Vec<(Range<usize>, Color)> = line
+                    .attrs_list()
+                    .spans_iter()
+                    .filter_map(|(part, attributes)| Some((part.clone(), faded(attributes.color_opt?, u8::MAX))))
+                    .collect();
+                read(index, line.text(), &parts);
+            }
+        });
+    }
+
     /// Returns the text around the caret with the caret and the selection.
     #[cfg(feature = "reader")]
     pub fn readable(&self) -> ReadableText {
@@ -196,6 +234,11 @@ impl TextArea {
         self.close_step();
     }
 
+    /// Treats the text as one that is in no file yet.
+    pub fn set_unsaved(&mut self) {
+        self.saved_at = None;
+    }
+
     fn close_step(&mut self) {
         if let Some(step) = self.done.last_mut() {
             step.is_open = false;
@@ -213,8 +256,8 @@ impl TextArea {
             Edit::DeleteAfter => self.editor.action(fonts, Action::Delete),
             Edit::DeleteWordBefore => self.delete_to(engine, Motion::PreviousWord),
             Edit::DeleteWordAfter => self.delete_to(engine, Motion::NextWord),
-            Edit::Indent => self.editor.action(fonts, Action::Indent),
-            Edit::Unindent => self.editor.action(fonts, Action::Unindent),
+            Edit::Indent => self.indent(),
+            Edit::Unindent => self.unindent(),
         }
         self.finish_step(is_letter);
     }

@@ -7,6 +7,8 @@ pub mod file_apps;
 pub mod file_types;
 pub mod geometry;
 pub mod icons;
+#[cfg(feature = "print")]
+pub mod print;
 #[cfg(feature = "reader")]
 pub mod reader;
 #[cfg(feature = "window")]
@@ -23,4 +25,4 @@ pub use geometry::{Point, Rect, Size};
 pub use icons::IconLoader;
 pub use resvg::tiny_skia::Pixmap;
 pub use text::{Align, FontKind, TextEngine, TextStyle, Weight};
-pub use text_area::{Edit, Motion, Place, Seek, TextArea, TextAreaLook, TextCounts};
+pub use text_area::{Edit, Indentation, Motion, Place, Seek, TextArea, TextAreaLook, TextCounts};

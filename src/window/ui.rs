@@ -45,6 +45,8 @@ pub enum Request {
     Minimize,
     ToggleMaximize,
     ToggleFullscreen,
+    /// Shows the window over the others with a token that another program got for it.
+    ComeToFront(String),
     Close,
     Copy(String),
     /// The text arrives later as an event.
@@ -87,6 +89,10 @@ pub struct Memory {
     focused: Option<Id>,
     /// Whether the focus is marked, which it is once the keyboard moved it.
     is_focus_shown: bool,
+    /// Whether the keyboard went to a control that may be scrolled out of sight.
+    seeks_focus: bool,
+    /// Where that control is.
+    focus_place: Option<Rect>,
     /// The controls the Tab key visits, in order.
     stops: Vec<Id>,
     /// Where the control is that was used last.
@@ -275,6 +281,7 @@ impl<'a> Ui<'a> {
         }) {
             self.memory.focused = Some(Id(id));
             self.memory.is_focus_shown = true;
+            self.memory.seeks_focus = true;
             self.refresh();
         }
         while let Some(is_backward) = self.input.take(|event| match event {
@@ -306,6 +313,7 @@ impl<'a> Ui<'a> {
         };
         self.memory.focused = Some(stops[next]);
         self.memory.is_focus_shown = true;
+        self.memory.seeks_focus = true;
         self.refresh();
     }
 
@@ -509,6 +517,9 @@ impl<'a> Ui<'a> {
             response.is_focused = true;
         }
         if response.is_focused {
+            if std::mem::take(&mut self.memory.seeks_focus) {
+                self.memory.focus_place = Some(rect);
+            }
             let is_used = [Keysym::Return, Keysym::KP_Enter, Keysym::space]
                 .into_iter()
                 .any(|key| self.shortcut(Modifiers::NONE, key));
@@ -519,6 +530,13 @@ impl<'a> Ui<'a> {
             self.refresh();
         }
         response
+    }
+
+    /// Returns where the control is that the keyboard went to, if it is in this part of the window.
+    pub fn take_focus_place(&mut self, part: Rect) -> Option<Rect> {
+        let place = self.memory.focus_place;
+        self.memory.focus_place.take_if(|place| part.contains(place.center()))?;
+        place
     }
 
     /// Returns where the control is that the user used last, below which a list can open.
@@ -564,6 +582,21 @@ impl<'a> Ui<'a> {
         DIGITS
             .into_iter()
             .position(|digit| self.shortcut(Modifiers::ALT, digit))
+    }
+
+    /// Takes letters that no field for text wants, but not a space at the start, which uses controls.
+    pub fn take_typed_text(&mut self) -> Option<String> {
+        let mut text = String::new();
+        while let Some(letters) = self.take(|event| match event {
+            Event::Key(press) => {
+                let letters = press.typed().filter(|letters| !text.is_empty() || *letters != " ");
+                letters.map(str::to_owned)
+            }
+            _ => None,
+        }) {
+            text.push_str(&letters);
+        }
+        (!text.is_empty()).then_some(text)
     }
 
     /// Takes the next key or pasted text for a control that has the focus.
@@ -828,5 +861,35 @@ mod tests {
         assert_eq!(draw(&[key(Keysym::space)]), [false, true]);
         assert_eq!(draw(&[key(Keysym::Tab)]), [false, false]);
         assert_eq!(draw(&[key(Keysym::Return)]), [true, false]);
+    }
+
+    #[test]
+    fn letters_outside_of_fields_are_taken_together() {
+        let typed = |text: &str| {
+            Event::Key(KeyPress {
+                key: Keysym::a,
+                text: Some(text.to_owned()),
+                modifiers: Modifiers::NONE,
+            })
+        };
+        let mut bench = Bench::new();
+        let mut taken = |events: &[Event]| bench.draw(events, |ui| ui.take_typed_text());
+        assert_eq!(taken(&[typed("a"), typed(" "), typed("b")]).as_deref(), Some("a b"));
+        assert_eq!(taken(&[typed(" ")]), None);
+        assert_eq!(taken(&[key(Keysym::Left)]), None);
+    }
+
+    #[test]
+    fn the_place_of_a_control_is_told_once_after_the_keyboard_went_there() {
+        let mut bench = Bench::new();
+        let mut draw = |events: &[Event]| {
+            bench.draw(events, |ui| {
+                ui.control(Id::new("one"), TOP);
+                ui.take_focus_place(AREA)
+            })
+        };
+        assert_eq!(draw(&[key(Keysym::Tab)]), None);
+        assert_eq!(draw(&[]), Some(TOP));
+        assert_eq!(draw(&[]), None);
     }
 }

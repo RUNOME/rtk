@@ -19,6 +19,7 @@ use smithay_client_toolkit::{
     },
     delegate_dispatch2, delegate_registry,
     dispatch2::Dispatch2,
+    globals::ProvidesBoundGlobal,
     output::{OutputHandler, OutputState},
     primary_selection::{
         PrimarySelectionManagerState, device::PrimarySelectionDeviceHandler, selection::PrimarySelectionSourceHandler,
@@ -79,6 +80,7 @@ use super::{
     frame::{Frame, ShadowCache, edge_cursor},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton, next_step},
     screens::Screen,
+    start_token::{START_TOKEN, remember_press, remember_window},
     touch::Finger,
     typing::Typing,
     ui::{CursorIcon, Memory, Outcome, Request, Tools, Ui, WindowState},
@@ -97,7 +99,6 @@ const FRACTIONAL_SCALE_UNITS: f32 = 120.0;
 const BYTES_PER_PIXEL: i32 = 4;
 /// The code of the left mouse button in the Linux input system.
 const BUTTON_LEFT: u32 = 0x110;
-const START_TOKEN: &str = "XDG_ACTIVATION_TOKEN";
 
 #[derive(Debug)]
 pub struct WindowError {
@@ -374,6 +375,9 @@ where
         is_open: true,
     };
     backend.use_start_token();
+    if let Some(Ok(activation)) = backend.activation.as_ref().map(ProvidesBoundGlobal::bound_global) {
+        remember_window(&backend.connection, &activation, backend.window.wl_surface());
+    }
     while backend.is_open {
         let timeout = backend
             .redraw_at
@@ -429,7 +433,13 @@ fn scroll_length(axis: &AxisScroll) -> f32 {
 impl Backend {
     /// Gets the focus when the program was started by a click.
     fn use_start_token(&self) {
-        if let (Some(activation), Ok(token)) = (&self.activation, std::env::var(START_TOKEN)) {
+        if let Ok(token) = std::env::var(START_TOKEN) {
+            self.come_to_front(token);
+        }
+    }
+
+    fn come_to_front(&self, token: String) {
+        if let Some(activation) = &self.activation {
             activation.activate::<Self>(self.window.wl_surface(), token);
         }
     }
@@ -597,6 +607,7 @@ impl Backend {
             Request::ToggleMaximize => self.window.set_maximized(),
             Request::ToggleFullscreen if self.state.is_fullscreen => self.window.unset_fullscreen(),
             Request::ToggleFullscreen => self.window.set_fullscreen(None),
+            Request::ComeToFront(token) => self.come_to_front(token),
             Request::Close => self.close(),
             Request::Copy(text) => self.clipboard.copy(Copied::Text(text), self.last_serial, &self.queue),
             Request::CopyFiles(files) => self.clipboard.copy(Copied::Files(files), self.last_serial, &self.queue),
@@ -723,6 +734,7 @@ impl Backend {
     /// Remembers the number of a press, which some requests must name.
     pub(super) fn note_press(&mut self, serial: u32) {
         self.last_serial = serial;
+        remember_press(self.seat.as_ref(), serial);
         self.press_serial = serial;
     }
 
@@ -982,6 +994,7 @@ impl KeyboardHandler for Backend {
         _held: &[Keysym],
     ) {
         self.last_serial = serial;
+        remember_press(self.seat.as_ref(), serial);
         self.input.has_focus = true;
         self.needs_drawing = true;
     }
@@ -994,6 +1007,7 @@ impl KeyboardHandler for Backend {
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, serial: u32, event: KeyEvent) {
         self.last_serial = serial;
+        remember_press(self.seat.as_ref(), serial);
         self.press_key(event);
     }
 

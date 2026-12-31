@@ -11,6 +11,7 @@ accesskit = { version = "0.25.2", optional = true }
 accesskit_unix = { version = "0.24.2", optional = true }
 cosmic-text = "0.19.0"
 jiff = { version = "1.1.1", optional = true }
+krilla = { version = "0.8.2", default-features = false, features = ["raster-images"], optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 resvg = { version = "0.51.0", default-features = false, features = ["raster-images"] }
 percent-encoding = "2"
@@ -21,6 +22,8 @@ unicode-width = "0.2"
 [features]
 # Windows for programs, which the desktop itself does not need.
 window = ["dep:jiff", "dep:smithay-client-toolkit", "reader"]
+# Text on pages for a printer.
+print = ["dep:krilla"]
 # Descriptions of a window for screen readers.
 reader = ["dep:accesskit", "dep:accesskit_unix"]
 
