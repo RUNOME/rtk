@@ -237,6 +237,24 @@ impl Canvas {
         }
     }
 
+    /// Fills the shape between corners.
+    pub fn fill_shape(&mut self, corners: &[Point], color: Color) {
+        let mut path = PathBuilder::new();
+        for (index, corner) in corners.iter().enumerate() {
+            if index == 0 {
+                path.move_to(corner.x, corner.y);
+            } else {
+                path.line_to(corner.x, corner.y);
+            }
+        }
+        path.close();
+        if let Some(path) = path.finish() {
+            let transform = self.transform();
+            self.pixmap
+                .fill_path(&path, &paint(color), FillRule::Winding, transform, None);
+        }
+    }
+
     /// Draws a picture stretched over a rectangle.
     pub fn draw_picture(&mut self, picture: &Pixmap, rect: Rect) {
         let transform = Transform::from_row(
