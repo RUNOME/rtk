@@ -7,6 +7,7 @@ pub mod file_apps;
 pub mod file_types;
 pub mod geometry;
 pub mod icons;
+pub mod languages;
 #[cfg(feature = "print")]
 pub mod print;
 #[cfg(feature = "reader")]
