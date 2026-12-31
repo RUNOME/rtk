@@ -2,7 +2,7 @@
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub use smithay_client_toolkit::seat::pointer::CursorIcon;
@@ -20,6 +20,8 @@ use crate::{
 
 /// The line that marks text an input method has not finished.
 const UNFINISHED_LINE_HEIGHT: f32 = 1.0;
+/// How long something is held over an area until that counts as resting there.
+const DROP_REST: Duration = Duration::from_millis(500);
 
 /// Recognizes a control from one drawing to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,6 +91,8 @@ pub struct Memory {
     stops: Vec<Id>,
     /// Where the control is that was used last.
     used_at: Option<Rect>,
+    /// The area that something is held over, and since when.
+    resting: Option<(Rect, Instant)>,
 }
 
 impl Memory {
@@ -146,6 +150,8 @@ pub struct DropResponse {
     pub is_over: bool,
     /// Where the pointer is while something hangs over it or is dropped.
     pub at: Option<Point>,
+    /// Whether it has been held still over the area for a while, which opens a folder.
+    pub has_rested: bool,
     pub dropped: Option<Copied>,
 }
 
@@ -422,6 +428,7 @@ impl<'a> Ui<'a> {
             response.is_over = self.outcome.accepted.is_some();
             response.at = response.is_over.then_some(hanging.at);
         }
+        response.has_rested = response.is_over && self.has_rested_over(rect);
         let dropped = self.input.take(|event| match event {
             Event::Dropped { at, content } if area.contains(*at) && kinds.iter().any(|kind| kind.fits(content)) => {
                 Some((*at, content.clone()))
@@ -433,6 +440,20 @@ impl<'a> Ui<'a> {
             response.dropped = Some(content);
         }
         response
+    }
+
+    /// Returns whether something was held over an area for long enough, and starts to wait again.
+    fn has_rested_over(&mut self, rect: Rect) -> bool {
+        let now = self.input.now;
+        let rests_since = match self.memory.resting {
+            Some((area, since)) if area == rect => since,
+            _ => now,
+        };
+        let has_rested = now - rests_since >= DROP_REST;
+        let since = if has_rested { now } else { rests_since };
+        self.memory.resting = Some((rect, since));
+        self.redraw_after(DROP_REST.saturating_sub(now - since));
+        has_rested
     }
 
     fn follow_buttons(&mut self, id: Id, rect: Rect, response: &mut Response) {
@@ -778,6 +799,24 @@ mod tests {
         };
         assert_eq!(areas(INSIDE_TOP), [false, true, false, false]);
         assert_eq!(areas(BELOW_TOP), [false, false, false, true]);
+    }
+
+    #[test]
+    fn something_held_over_an_area_rests_there_after_a_while() {
+        let mut bench = Bench::new();
+        let start = Instant::now();
+        let mut rests = |after: Duration, area: Rect| {
+            bench.draw(&[], |ui| {
+                ui.input.now = start + after;
+                ui.has_rested_over(area)
+            })
+        };
+        assert!(!rests(Duration::ZERO, TOP));
+        assert!(!rests(DROP_REST / 2, TOP));
+        assert!(rests(DROP_REST, TOP));
+        assert!(!rests(DROP_REST * 2 - Duration::from_millis(1), TOP));
+        assert!(!rests(DROP_REST * 3, AREA));
+        assert!(!rests(DROP_REST * 3, TOP));
     }
 
     #[test]

@@ -402,6 +402,19 @@ fn button_from_code(code: u32) -> Option<PointerButton> {
     }
 }
 
+/// Returns the key that does the same as a button at the side of a mouse.
+fn key_from_button(code: u32) -> Option<Keysym> {
+    const SIDE: u32 = 0x113;
+    const EXTRA: u32 = 0x114;
+    const FORWARD: u32 = 0x115;
+    const BACK: u32 = 0x116;
+    match code {
+        SIDE | BACK => Some(Keysym::XF86_Back),
+        EXTRA | FORWARD => Some(Keysym::XF86_Forward),
+        _ => None,
+    }
+}
+
 /// Returns how far an axis moved, from whole wheel steps or from a touchpad.
 fn scroll_length(axis: &AxisScroll) -> f32 {
     if axis.value120 != 0 {
@@ -743,6 +756,13 @@ impl Backend {
         });
         if let Some(button) = button_from_code(code) {
             self.push(Event::Press { button, at, clicks });
+        }
+        if let Some(key) = key_from_button(code) {
+            self.push(Event::Key(KeyPress {
+                key,
+                text: None,
+                modifiers: self.input.modifiers,
+            }));
         }
     }
 
