@@ -78,8 +78,8 @@ fn entries(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Returns the files of a list, the last used first.
-fn recent_in(text: &str) -> Vec<PathBuf> {
+/// Returns the files of a list with when they were used, the last one first.
+fn used_in(text: &str) -> Vec<(Timestamp, PathBuf)> {
     let mut files: Vec<(Timestamp, PathBuf)> = entries(text)
         .filter_map(|entry| {
             let path = path_from_uri(&unescape(attribute(entry, "href")?))?;
@@ -88,12 +88,22 @@ fn recent_in(text: &str) -> Vec<PathBuf> {
         })
         .collect();
     files.sort_by(|(one, _), (other, _)| other.cmp(one));
-    files.into_iter().map(|(_, path)| path).collect()
+    files
+}
+
+/// Returns the files of a list, the last used first.
+fn recent_in(text: &str) -> Vec<PathBuf> {
+    used_in(text).into_iter().map(|(_, path)| path).collect()
 }
 
 /// Returns the files that programs used last, which may be gone by now.
 pub fn recent() -> io::Result<Vec<PathBuf>> {
     read(recent_list()).map(|text| recent_in(&text))
+}
+
+/// Returns the files that programs used last with the times, which may be gone by now.
+pub fn recent_with_times() -> io::Result<Vec<(Timestamp, PathBuf)>> {
+    read(recent_list()).map(|text| used_in(&text))
 }
 
 /// Forgets all files that were used.
@@ -200,7 +210,8 @@ mod tests {
         let text = with_files(&text, std::slice::from_ref(&second), "app", &FileTypes::load(), time(2));
         assert_eq!(recent_in(&text), [second.clone(), first.clone()]);
         let text = with_files(&text, std::slice::from_ref(&first), "app", &FileTypes::load(), time(3));
-        assert_eq!(recent_in(&text), [first, second]);
+        assert_eq!(recent_in(&text), [first.clone(), second.clone()]);
+        assert_eq!(used_in(&text), [(time(3), first), (time(2), second)]);
         assert_eq!(entries(&text).count(), 2);
         assert!(text.ends_with("</bookmark>\n</xbel>\n"));
     }
