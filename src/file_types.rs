@@ -17,6 +17,21 @@ const UNKNOWN: &str = "application/octet-stream";
 /// This much of a file without a known name tells text from other content.
 const SAMPLE_BYTES: u64 = 4096;
 
+/// Finds the English name of a kind in its description.
+fn name_in(description: &str) -> Option<&str> {
+    let (_, rest) = description.split_once("<comment>")?;
+    rest.split_once("</comment>").map(|(name, _)| name)
+}
+
+/// Returns what people call a kind of file, such as Plain text document.
+pub fn kind_name(kind: &str) -> Option<String> {
+    let file = format!("mime/{kind}.xml");
+    let mut descriptions = data_folders()
+        .into_iter()
+        .filter_map(|folder| fs::read_to_string(folder.join(&file)).ok());
+    descriptions.find_map(|description| name_in(&description).map(str::to_owned))
+}
+
 /// Kinds of files by their names, and which kinds are special forms of others.
 #[derive(Debug, Default)]
 pub struct FileTypes {
@@ -179,5 +194,12 @@ mod tests {
         assert!(is_text(&"né".as_bytes()[..2]));
         assert!(!is_text(b"\x7fELF\0\0"));
         assert!(!is_text(&[0xff, 0xfe, b'a']));
+    }
+
+    #[test]
+    fn a_kind_has_the_name_without_a_language() {
+        let description = "<comment xml:lang=\"de\">Text</comment>\n<comment>Plain text document</comment>";
+        assert_eq!(name_in(description), Some("Plain text document"));
+        assert_eq!(name_in("<mime-type/>"), None);
     }
 }

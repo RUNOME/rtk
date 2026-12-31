@@ -123,6 +123,11 @@ impl Color {
         let alpha = (f32::from(u8::MAX) * opacity.clamp(0.0, 1.0)).round() as u8;
         Self { alpha, ..self }
     }
+
+    /// Keeps a share of how much the color covers.
+    pub fn faded(self, share: f32) -> Self {
+        self.with_opacity(f32::from(self.alpha) / f32::from(u8::MAX) * share)
+    }
 }
 
 #[cfg(test)]

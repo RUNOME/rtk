@@ -4,6 +4,7 @@ mod backend;
 mod clipboard;
 mod copied;
 mod dragging;
+mod family;
 mod fling;
 mod frame;
 mod input;
@@ -12,9 +13,9 @@ mod touch;
 mod typing;
 mod ui;
 
-use smithay_client_toolkit::reexports::calloop::ping::Ping;
+use smithay_client_toolkit::reexports::calloop::ping::{Ping, make_ping};
 
-pub use backend::{WindowError, run};
+pub use backend::{WindowError, run, run_dialog};
 pub use copied::{Copied, CopiedFiles};
 pub use dragging::{Dragged, DropKind, Hanging};
 pub use input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton};
@@ -22,7 +23,11 @@ pub use screens::{Screen, ScreenMode};
 pub use typing::TypingPlace;
 pub use ui::{CursorIcon, DropResponse, Id, Memory, Outcome, Request, Response, TextEvent, Tools, Ui, WindowState};
 
+use self::family::SharedName;
 use crate::{Color, Size};
+
+/// What the portal puts before the names of windows on Wayland.
+const WAYLAND_NAME: &str = "wayland:";
 
 /// The program behind a window.
 pub trait App {
@@ -55,10 +60,28 @@ pub struct WindowOptions {
 
 /// Tells a window from another thread that there is something new to show.
 #[derive(Clone, Debug)]
-pub struct Waker(Ping);
+pub struct Waker {
+    ping: Ping,
+    name: SharedName,
+}
 
 impl Waker {
+    /// Returns a waker without a window, which tests need.
+    pub fn without_window() -> std::io::Result<Self> {
+        let (ping, _) = make_ping()?;
+        Ok(Self::new(ping, SharedName::default()))
+    }
+
+    fn new(ping: Ping, name: SharedName) -> Self {
+        Self { ping, name }
+    }
+
+    /// Returns what dialogs of other programs call the window, in the way the desktop portal expects it.
+    pub fn window_name(&self) -> Option<String> {
+        self.name.get().map(|name| format!("{WAYLAND_NAME}{name}"))
+    }
+
     pub fn wake(&self) {
-        self.0.ping();
+        self.ping.ping();
     }
 }

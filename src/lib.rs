@@ -9,6 +9,8 @@ pub mod geometry;
 pub mod icons;
 #[cfg(feature = "reader")]
 pub mod reader;
+#[cfg(feature = "window")]
+pub mod recent;
 pub mod text;
 pub mod text_area;
 pub mod uri;
@@ -21,4 +23,4 @@ pub use geometry::{Point, Rect, Size};
 pub use icons::IconLoader;
 pub use resvg::tiny_skia::Pixmap;
 pub use text::{Align, FontKind, TextEngine, TextStyle, Weight};
-pub use text_area::{Edit, Motion, TextArea, TextAreaLook};
+pub use text_area::{Edit, Motion, Place, Seek, TextArea, TextAreaLook, TextCounts};

@@ -70,10 +70,11 @@ use smithay_client_toolkit::{
 use tracing::{error, warn};
 
 use super::{
-    App, Waker, WindowOptions,
+    App, WAYLAND_NAME, Waker, WindowOptions,
     clipboard::{Arrival, Clipboard},
     copied::{Copied, FILE_TYPES, TEXT_TYPES},
     dragging::{DragPicture, Dragged},
+    family::{Family, SharedName},
     fling::{Fling, SpeedMeter},
     frame::{Frame, ShadowCache, edge_cursor},
     input::{Event, Input, KeyPress, Keysym, Modifiers, PointerButton, next_step},
@@ -182,6 +183,8 @@ pub struct Backend {
     /// The last picture the desktop got.
     shown: Option<(Frame, Canvas)>,
     pub(super) window: Window,
+    /// Keeps the window connected to those of other programs.
+    _family: Family,
     viewporter: Option<WpViewporter>,
     viewport: Option<WpViewport>,
     shortcuts_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
@@ -222,9 +225,39 @@ pub struct Backend {
     is_open: bool,
 }
 
+/// Says whether a window stands on its own.
+enum Role<'a> {
+    Main,
+    /// Belongs to the window with this name, if it is known.
+    Dialog(&'a str),
+}
+
 /// Shows a window until it is closed.
 pub fn run<A: App + 'static, E>(
     options: WindowOptions,
+    start: impl FnOnce(Waker) -> Result<A, E>,
+) -> Result<(), WindowError>
+where
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    run_as(options, Role::Main, start)
+}
+
+/// Shows a dialog over the window of another program, which the desktop portal names.
+pub fn run_dialog<A: App + 'static, E>(
+    options: WindowOptions,
+    parent: &str,
+    start: impl FnOnce(Waker) -> Result<A, E>,
+) -> Result<(), WindowError>
+where
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    run_as(options, Role::Dialog(parent), start)
+}
+
+fn run_as<A: App + 'static, E>(
+    options: WindowOptions,
+    role: Role,
     start: impl FnOnce(Waker) -> Result<A, E>,
 ) -> Result<(), WindowError>
 where
@@ -261,6 +294,14 @@ where
     let window = shell.create_window(surface, WindowDecorations::RequestClient, &queue);
     window.set_app_id(options.app_id);
     window.set_min_size(Some((options.min_size.width as u32, options.min_size.height as u32)));
+    let name = SharedName::default();
+    let family = match role {
+        Role::Main => Family::of_main_window(&globals, &queue, window.wl_surface(), name.clone()),
+        Role::Dialog(parent) => {
+            let parent = parent.strip_prefix(WAYLAND_NAME).map(str::to_owned);
+            Family::of_dialog(&globals, &queue, &window, parent)
+        }
+    };
     window.commit();
 
     let (ping, wakes) = ping::make_ping().map_err(failed("could not wait for the program"))?;
@@ -276,9 +317,9 @@ where
         })
         .map_err(|error| failed("could not wait for the clipboard")(error.error))?;
 
-    let reader_waker = Waker(ping.clone());
+    let reader_waker = Waker::new(ping.clone(), name.clone());
     let reader = Reader::new(move || reader_waker.wake());
-    let app = start(Waker(ping)).map_err(failed("the program could not start"))?;
+    let app = start(Waker::new(ping, name)).map_err(failed("the program could not start"))?;
     let first_bytes = (options.size.width * options.size.height) as usize * BYTES_PER_PIXEL as usize;
     let pool = SlotPool::new(first_bytes, &shm).map_err(failed("there is no memory for the window"))?;
     let mut backend = Backend {
@@ -303,6 +344,7 @@ where
         shadow: ShadowCache::default(),
         shown: None,
         window,
+        _family: family,
         viewporter,
         viewport,
         shortcuts_manager: globals.bind(&queue, 1..=1, Silent).ok(),

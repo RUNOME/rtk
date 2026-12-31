@@ -4,8 +4,10 @@ use std::{
     collections::HashSet,
     env,
     ffi::OsString,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
     time::SystemTime,
 };
 
@@ -188,6 +190,28 @@ pub fn is_in_path(program: &str) -> bool {
         return Path::new(program).exists();
     }
     env::var_os("PATH").is_some_and(|path| env::split_paths(&path).any(|folder| folder.join(program).exists()))
+}
+
+/// Returns the text that all programs starting with some letters have in common, if it says more than those.
+pub fn complete_program(start: &str) -> Option<String> {
+    let path = env::var_os("PATH")?;
+    let folders = env::split_paths(&path).filter_map(|folder| fs::read_dir(folder).ok());
+    let names = folders
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok());
+    let common = common_start(names.filter(|name| name.starts_with(start)))?;
+    (common.len() > start.len()).then_some(common)
+}
+
+/// Returns the letters that all names start with.
+fn common_start(names: impl Iterator<Item = String>) -> Option<String> {
+    names.reduce(|mut common, name| {
+        let same = common.chars().zip(name.chars()).take_while(|(one, other)| one == other);
+        let length = same.map(|(letter, _)| letter.len_utf8()).sum();
+        common.truncate(length);
+        common
+    })
 }
 
 /// Splits a value that lists several things.
@@ -445,6 +469,23 @@ impl AppSystem {
         found.sort_unstable();
         found.into_iter().map(|(_, index)| index).collect()
     }
+}
+
+/// Starts a program that lives on after the window closes.
+pub fn start(command: &mut Command) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    // The system keeps a finished program around until somebody asks for its result.
+    thread::Builder::new().name("program".to_owned()).spawn(move || {
+        if let Err(error) = child.wait() {
+            tracing::warn!(%error, "A program ended without a result");
+        }
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

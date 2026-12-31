@@ -168,6 +168,8 @@ pub struct Ui<'a> {
     is_pointer_taken: bool,
     /// The part of the window that shows what is drawn now.
     visible: Rect,
+    /// What will be drawn over this part, which keeps the pointer from what is drawn now.
+    shield: Option<Rect>,
 }
 
 /// The parts that stay the same for every drawing of a window.
@@ -198,6 +200,7 @@ impl<'a> Ui<'a> {
             next_name: None,
             is_covered: false,
             is_pointer_taken: false,
+            shield: None,
             visible: area,
         }
     }
@@ -341,6 +344,18 @@ impl<'a> Ui<'a> {
         result
     }
 
+    /// Draws something that cannot be reached with the pointer where something else will lie over it.
+    pub fn below<T>(&mut self, shield: Option<Rect>, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.shield, shield);
+        let result = draw(self);
+        self.shield = before;
+        result
+    }
+
+    fn is_shielded(&self, point: Point) -> bool {
+        self.shield.is_some_and(|shield| shield.contains(point))
+    }
+
     /// Draws something of which only the given area can be seen and used.
     pub fn clipped<T>(&mut self, area: Rect, draw: impl FnOnce(&mut Self) -> T) -> T {
         let part = self.canvas.part(area);
@@ -362,7 +377,8 @@ impl<'a> Ui<'a> {
 
     /// Returns the pointer if it is over an area nothing else covers.
     pub fn pointer_in(&self, rect: Rect) -> Option<Point> {
-        let is_inside = |point: &Point| rect.contains(*point) && self.visible.contains(*point);
+        let is_inside =
+            |point: &Point| rect.contains(*point) && self.visible.contains(*point) && !self.is_shielded(*point);
         self.input.pointer.filter(is_inside).filter(|_| !self.is_covered)
     }
 
@@ -421,8 +437,12 @@ impl<'a> Ui<'a> {
 
     fn follow_buttons(&mut self, id: Id, rect: Rect, response: &mut Response) {
         let area = rect.intersection(&self.visible);
+        let shield = self.shield;
+        let is_shielded = |at: Point| shield.is_some_and(|shield| shield.contains(at));
         while let Some((button, at, clicks)) = self.input.take(|event| match event {
-            Event::Press { button, at, clicks } if area.contains(*at) => Some((*button, *at, *clicks)),
+            Event::Press { button, at, clicks } if area.contains(*at) && !is_shielded(*at) => {
+                Some((*button, *at, *clicks))
+            }
             _ => None,
         }) {
             self.memory.held = Some((id, button));

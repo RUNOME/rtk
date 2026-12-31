@@ -39,6 +39,32 @@ pub struct TextAreaLook {
     pub wraps: bool,
 }
 
+/// A part of one line, given in bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub line: usize,
+    pub part: Range<usize>,
+}
+
+/// Which place a search goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seek {
+    /// The one at the start of the selection, or the next one.
+    Here,
+    Next,
+    Previous,
+}
+
+/// How much text there is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextCounts {
+    pub lines: usize,
+    pub words: usize,
+    /// The letters without spaces.
+    pub letters: usize,
+    pub all_letters: usize,
+}
+
 /// What an undo step takes back.
 struct Step {
     change: Change,
@@ -219,6 +245,14 @@ impl TextArea {
         self.editor.delete_selection();
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.done.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.undone.is_empty()
+    }
+
     pub fn undo(&mut self) {
         if let Some(mut step) = self.done.pop() {
             step.change.reverse();
@@ -365,39 +399,139 @@ impl TextArea {
             .with_buffer_mut(|buffer| buffer.set_scroll(Scroll::new(line, 0.0, 0.0)));
     }
 
-    /// Selects the next place with some text, from the start again after the end, ignoring capital letters.
-    pub fn find(&mut self, wanted: &str, is_backward: bool) -> bool {
-        let wanted: Vec<char> = wanted.chars().flat_map(char::to_lowercase).collect();
-        if wanted.is_empty() {
-            return false;
+    /// Returns every place that a search finds, with the number of its line counted from 0.
+    pub fn places(&self, search: impl Fn(&str) -> Vec<Range<usize>>) -> Vec<Place> {
+        self.editor.with_buffer(|buffer| {
+            let lines = buffer.lines.iter().enumerate();
+            lines
+                .flat_map(|(line, text)| {
+                    let found = search(text.text()).into_iter();
+                    found.map(move |part| Place { line, part })
+                })
+                .collect()
+        })
+    }
+
+    /// Returns which of the places is selected.
+    pub fn selected_place(&self, places: &[Place]) -> Option<usize> {
+        let (start, end) = self.editor.selection_bounds()?;
+        let selected = Place {
+            line: start.line,
+            part: start.index..end.index,
+        };
+        if start.line != end.line {
+            return None;
         }
-        let (start, end) = self
-            .editor
-            .selection_bounds()
-            .unwrap_or((self.editor.cursor(), self.editor.cursor()));
-        let found = self.editor.with_buffer(|buffer| {
-            let count = buffer.lines.len();
-            // The line of the caret is searched twice, once for each side of the caret.
-            (0..=count).find_map(|step| {
-                let line = if is_backward {
-                    (start.line + count - step) % count
-                } else {
-                    (end.line + step) % count
+        places.iter().position(|place| *place == selected)
+    }
+
+    /// Selects one of the places, from the start again after the end.
+    pub fn go_to_place(&mut self, places: &[Place], seek: Seek) {
+        let caret = self.editor.cursor();
+        let (start, end) = self.editor.selection_bounds().unwrap_or((caret, caret));
+        let start_of = |place: &Place| (place.line, place.part.start);
+        let next = match seek {
+            Seek::Previous => {
+                let before = places
+                    .iter()
+                    .rev()
+                    .find(|place| start_of(place) < (start.line, start.index));
+                before.or(places.last())
+            }
+            Seek::Here => {
+                let here = places.partition_point(|place| start_of(place) < (start.line, start.index));
+                places.get(here).or(places.first())
+            }
+            Seek::Next => {
+                let from = (end.line, end.index);
+                // An empty place at the caret is where the last step led.
+                let is_passed = |place: &Place| {
+                    let is_here = place.part.is_empty() && start_of(place) == from;
+                    start_of(place) < from || is_here
                 };
-                let is_allowed = |place: &Range<usize>| match (step, is_backward) {
-                    (0, false) => place.start >= end.index,
-                    (0, true) => place.end <= start.index,
-                    _ => true,
-                };
-                let mut places = places_in(buffer.lines[line].text(), &wanted).filter(is_allowed);
-                let place = if is_backward { places.last() } else { places.next() };
-                place.map(|place| (line, place))
-            })
-        });
-        if let Some((line, place)) = &found {
-            self.select(Cursor::new(*line, place.start), Cursor::new(*line, place.end));
+                places.get(places.partition_point(is_passed)).or(places.first())
+            }
+        };
+        if let Some(Place { line, part }) = next {
+            self.select(Cursor::new(*line, part.start), Cursor::new(*line, part.end));
         }
-        found.is_some()
+    }
+
+    /// Replaces the places, which are in the order of the text, in one step.
+    pub fn replace(&mut self, places: &[Place], new: impl Fn(&str, Range<usize>) -> String) {
+        if places.is_empty() {
+            return;
+        }
+        self.close_step();
+        self.editor.set_selection(Selection::None);
+        self.editor.start_change();
+        let mut caret = Cursor::default();
+        // The places before a change stay where they are.
+        for Place { line, part } in places.iter().rev() {
+            let text = self
+                .editor
+                .with_buffer(|buffer| new(buffer.lines[*line].text(), part.clone()));
+            let start = Cursor::new(*line, part.start);
+            self.editor.delete_range(start, Cursor::new(*line, part.end));
+            caret = self.editor.insert_at(start, &text, None);
+        }
+        self.finish_step(false);
+        self.editor.set_cursor(caret);
+    }
+
+    /// Returns where the visible ones of the places are, after the text was laid out for the same area.
+    pub fn place_areas(&self, places: &[Place], area: Rect) -> Vec<Rect> {
+        self.editor.with_buffer(|buffer| {
+            let mut areas = Vec::new();
+            for run in buffer.layout_runs() {
+                let first = places.partition_point(|place| place.line < run.line_i);
+                for Place { line, part } in places[first..].iter().take_while(|place| place.line == run.line_i) {
+                    let (start, end) = (Cursor::new(*line, part.start), Cursor::new(*line, part.end));
+                    areas.extend(run.highlight(start, end).map(|(x, width)| {
+                        Rect::new(
+                            area.x + x / self.scale,
+                            area.y + run.line_top / self.scale,
+                            width / self.scale,
+                            run.line_height / self.scale,
+                        )
+                    }));
+                }
+            }
+            areas
+        })
+    }
+
+    /// Returns the rows of the line with the caret, after the text was laid out for the same area.
+    pub fn caret_line_area(&self, area: Rect) -> Option<Rect> {
+        let line = self.editor.cursor().line;
+        self.editor.with_buffer(|buffer| {
+            let mut rows = buffer.layout_runs().filter(|run| run.line_i == line);
+            let first = rows.next()?;
+            let height = first.line_height * (1 + rows.count()) as f32;
+            Some(Rect::new(
+                area.x,
+                area.y + first.line_top / self.scale,
+                area.width,
+                height / self.scale,
+            ))
+        })
+    }
+
+    /// Counts what the text consists of.
+    pub fn counts(&self) -> TextCounts {
+        self.editor.with_buffer(|buffer| {
+            let mut counts = TextCounts {
+                lines: buffer.lines.len(),
+                ..TextCounts::default()
+            };
+            for line in &buffer.lines {
+                let text = line.text();
+                counts.words += text.split_whitespace().count();
+                counts.letters += text.chars().filter(|letter| !letter.is_whitespace()).count();
+                counts.all_letters += text.chars().count() + line.ending().as_str().chars().count();
+            }
+            counts
+        })
     }
 
     /// Fits the text into an area and returns where each visible line starts, with its number.
@@ -473,22 +607,6 @@ impl TextArea {
         );
         canvas.draw_part(&part);
     }
-}
-
-/// Returns every place in a line with some text, which is given in small letters.
-fn places_in<'a>(line: &'a str, wanted: &'a [char]) -> impl Iterator<Item = Range<usize>> + 'a {
-    line.char_indices().filter_map(move |(start, _)| {
-        let mut rest = wanted;
-        for (index, letter) in line[start..].char_indices() {
-            for small in letter.to_lowercase() {
-                rest = rest.strip_prefix(&[small])?;
-            }
-            if rest.is_empty() {
-                return Some(start..start + index + letter.len_utf8());
-            }
-        }
-        None
-    })
 }
 
 #[cfg(test)]
@@ -585,22 +703,81 @@ mod tests {
         assert!(area.is_changed());
     }
 
+    fn places_of(area: &TextArea, wanted: &str) -> Vec<Place> {
+        area.places(|line| {
+            let found = line.match_indices(wanted);
+            found.map(|(start, text)| start..start + text.len()).collect()
+        })
+    }
+
     #[test]
-    fn searching_goes_around_and_ignores_capital_letters() {
+    fn searching_goes_around_in_both_directions() {
         let mut engine = TextEngine::new();
-        let mut area = area(&mut engine, "Éa éA\nnothing\néa");
-        let mut find = |is_backward| {
-            assert!(area.find("ÉA", is_backward));
-            let (line, letter) = area.position();
-            (line, letter - 2, area.selected_text().unwrap_or_default())
+        let mut area = area(&mut engine, "éa éa\nnothing\néa");
+        let places = places_of(&area, "éa");
+        let mut find = |seek| {
+            area.go_to_place(&places, seek);
+            assert_eq!(area.selected_text().as_deref(), Some("éa"));
+            area.selected_place(&places)
         };
-        assert_eq!(find(false), (1, 1, "Éa".to_owned()));
-        assert_eq!(find(false), (1, 4, "éA".to_owned()));
-        assert_eq!(find(false), (3, 1, "éa".to_owned()));
-        assert_eq!(find(false), (1, 1, "Éa".to_owned()));
-        assert_eq!(find(true), (3, 1, "éa".to_owned()));
-        assert_eq!(find(true), (1, 4, "éA".to_owned()));
-        assert!(!area.find("missing", false));
+        let steps = [
+            (Seek::Here, 0),
+            (Seek::Here, 0),
+            (Seek::Next, 1),
+            (Seek::Next, 2),
+            (Seek::Next, 0),
+            (Seek::Previous, 2),
+            (Seek::Previous, 1),
+        ];
+        for (seek, expected) in steps {
+            assert_eq!(find(seek), Some(expected), "{seek:?}");
+        }
+    }
+
+    #[test]
+    fn all_places_are_replaced_in_one_step() {
+        let mut engine = TextEngine::new();
+        let mut area = area(&mut engine, "a-a\nb\na");
+        let places = places_of(&area, "a");
+        area.replace(&places, |line, part| line[part].to_uppercase() + "é");
+        assert_eq!(area.text(), "Aé-Aé\nb\nAé");
+        area.undo();
+        assert_eq!((area.text().as_str(), area.is_changed()), ("a-a\nb\na", false));
+        area.replace(&places[..1], |_, _| "long".to_owned());
+        area.edit(&mut engine, Edit::Insert("!".to_owned()));
+        assert_eq!(area.text(), "long!-a\nb\na");
+    }
+
+    #[test]
+    fn found_places_are_marked_where_their_letters_are() {
+        let mut engine = TextEngine::new();
+        let mut text = area(&mut engine, "one two one\none");
+        let look = TextAreaLook {
+            style: TextStyle::new(14.0, Color::WHITE),
+            selection: Color::BLACK,
+            caret: None,
+            wraps: false,
+        };
+        text.lay_out(&mut engine, &look, AREA, 2.0);
+        let areas = text.place_areas(&places_of(&text, "one"), AREA);
+        assert_eq!(areas.len(), 3);
+        assert!(areas[0].x < 1.0 && areas[1].x > areas[0].right() && areas[2].y > areas[1].y);
+        assert!((areas[0].width - areas[2].width).abs() < 1.0);
+        let line = text.caret_line_area(AREA).expect("the caret is visible");
+        assert_eq!((line.y, line.width), (0.0, AREA.width));
+    }
+
+    #[test]
+    fn words_and_letters_are_counted() {
+        let mut engine = TextEngine::new();
+        let counts = area(&mut engine, "one two\n\nthré").counts();
+        let expected = TextCounts {
+            lines: 3,
+            words: 3,
+            letters: 10,
+            all_letters: 13,
+        };
+        assert_eq!(counts, expected);
     }
 
     #[test]
