@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    env, fs,
+    fs,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -17,38 +17,13 @@ use resvg::{
 };
 use tracing::debug;
 
-use crate::Color;
+use crate::{Color, folders::data_folders};
 
 /// Themes to search, best first.
 const THEMES: &[&str] = &["Adwaita", "hicolor", "AdwaitaLegacy"];
 const EXTENSIONS: &[&str] = &["svg", "png"];
 /// Folder size of drawings that fit every size.
 const SCALABLE_SIZE_PX: u32 = u32::MAX;
-
-/// Returns the folders that hold shared program data, the user's own first.
-pub fn data_folders() -> Vec<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let own = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".local/share")));
-    let shared = env::var("XDG_DATA_DIRS")
-        .ok()
-        .filter(|folders| !folders.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
-    let flatpak = home.map(|home| home.join(".local/share/flatpak/exports/share"));
-    let mut folders: Vec<PathBuf> = own.into_iter().collect();
-    let others = shared
-        .split(':')
-        .map(PathBuf::from)
-        .chain(flatpak)
-        .chain([PathBuf::from("/var/lib/flatpak/exports/share")]);
-    for folder in others {
-        if !folders.contains(&folder) {
-            folders.push(folder);
-        }
-    }
-    folders
-}
 
 /// Reads the size from a theme folder such as 48x48 or scalable.
 fn folder_size_px(name: &str) -> Option<u32> {

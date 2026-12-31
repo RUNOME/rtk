@@ -9,23 +9,26 @@ publish = false
 [dependencies]
 accesskit = { version = "0.25.2", optional = true }
 accesskit_unix = { version = "0.24.2", optional = true }
-cosmic-text = "0.19.0"
+cosmic-text = { version = "0.19.0", optional = true }
 jiff = { version = "1.1.1", optional = true }
 krilla = { version = "0.8.2", default-features = false, features = ["raster-images"], optional = true }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-resvg = { version = "0.51.0", default-features = false, features = ["raster-images"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
+resvg = { version = "0.51.0", default-features = false, features = ["raster-images"], optional = true }
 percent-encoding = "2"
 smithay-client-toolkit = { version = "0.21.1", optional = true }
 tracing = "0.1"
-unicode-width = "0.2"
+unicode-width = { version = "0.2", optional = true }
 
 [features]
+default = ["drawing"]
+# Everything on the screen, which programs without a window leave out.
+drawing = ["dep:cosmic-text", "dep:image", "dep:resvg", "dep:unicode-width"]
 # Windows for programs, which the desktop itself does not need.
-window = ["dep:jiff", "dep:smithay-client-toolkit", "reader"]
+window = ["drawing", "dep:jiff", "dep:smithay-client-toolkit", "reader"]
 # Text on pages for a printer.
-print = ["dep:krilla"]
+print = ["drawing", "dep:krilla"]
 # Descriptions of a window for screen readers.
-reader = ["dep:accesskit", "dep:accesskit_unix"]
+reader = ["drawing", "dep:accesskit", "dep:accesskit_unix"]
 
 [lints.rust]
 unsafe_code = "deny"

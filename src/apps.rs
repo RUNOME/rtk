@@ -11,7 +11,7 @@ use std::{
     time::SystemTime,
 };
 
-use crate::{icons::data_folders, uri::file_uri};
+use crate::{folders::data_folders, uri::file_uri};
 
 pub(crate) const DESKTOP_NAMES: &[&str] = &["RUNOME", "GNOME"];
 /// An input method that is known to work here, although its entry does not say so.
@@ -69,7 +69,7 @@ impl AppAction {
 }
 
 /// Returns the words of a command that starts without a file.
-fn without_files(command: &[String]) -> Vec<String> {
+pub(crate) fn without_files(command: &[String]) -> Vec<String> {
     let words = fill(command, &[]).into_iter();
     words.map(|word| word.to_string_lossy().into_owned()).collect()
 }
@@ -221,10 +221,10 @@ pub(crate) fn list(value: Option<&str>) -> Vec<String> {
 }
 
 /// The lines of one part of a desktop entry.
-struct Group<'a>(Vec<(&'a str, &'a str)>);
+pub(crate) struct Group<'a>(Vec<(&'a str, &'a str)>);
 
 impl<'a> Group<'a> {
-    fn find(text: &'a str, title: &str) -> Self {
+    pub(crate) fn find(text: &'a str, title: &str) -> Self {
         let lines = text
             .lines()
             .skip_while(|line| line.trim() != title)
@@ -239,7 +239,7 @@ impl<'a> Group<'a> {
         )
     }
 
-    fn plain(&self, wanted: &str) -> Option<&'a str> {
+    pub(crate) fn plain(&self, wanted: &str) -> Option<&'a str> {
         self.0.iter().find(|(key, _)| *key == wanted).map(|(_, value)| *value)
     }
 

@@ -9,7 +9,7 @@ use std::{
 use crate::{
     apps::{App, AppSystem, DESKTOP_NAMES, list},
     file_types::FileTypes,
-    icons::data_folders,
+    folders::data_folders,
 };
 
 const DEFAULTS: &str = "[Default Applications]";

@@ -9,7 +9,7 @@ use std::{
 
 use tracing::debug;
 
-use crate::icons::data_folders;
+use crate::folders::data_folders;
 
 pub const FOLDER: &str = "inode/directory";
 const TEXT: &str = "text/plain";
