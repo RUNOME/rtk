@@ -40,6 +40,8 @@ pub struct TextAreaLook {
     /// Nothing while the caret is hidden.
     pub caret: Option<Color>,
     pub wraps: bool,
+    /// How high a row is, as a multiple of the size of the letters.
+    pub line_height: f32,
 }
 
 /// A part of one line, given in bytes.
@@ -85,6 +87,7 @@ pub struct TextArea {
     revision: u64,
     indentation: Indentation,
     style: TextStyle,
+    line_height: f32,
     scale: f32,
 }
 
@@ -104,6 +107,7 @@ impl TextArea {
             saved_at: Some(0),
             revision: 0,
             style,
+            line_height: LINE_HEIGHT_RATIO,
             scale: 1.0,
         }
     }
@@ -586,6 +590,7 @@ impl TextArea {
         scale: f32,
     ) -> Vec<(usize, f32)> {
         self.scale = scale;
+        self.line_height = look.line_height;
         if (look.style.size, look.style.font) != (self.style.size, self.style.font) {
             self.style = look.style;
         }
@@ -594,7 +599,7 @@ impl TextArea {
         self.editor.with_buffer_mut(|buffer| {
             buffer.set_wrap(wrap);
             buffer.set_metrics_and_size(
-                Metrics::new(size_px, (size_px * LINE_HEIGHT_RATIO).round()),
+                Metrics::new(size_px, (size_px * look.line_height).round()),
                 Some(area.width * scale),
                 Some(area.height * scale),
             );
@@ -612,7 +617,7 @@ impl TextArea {
     /// Returns where letters are added, after the text was laid out for the same area.
     pub fn caret_area(&self, area: Rect) -> Option<Rect> {
         let (x, y) = self.editor.cursor_position()?;
-        let height = self.style.size * LINE_HEIGHT_RATIO;
+        let height = self.style.size * self.line_height;
         Some(Rect::new(
             area.x + x as f32 / self.scale,
             area.y + y as f32 / self.scale,
@@ -713,6 +718,7 @@ mod tests {
             selection: Color::WHITE,
             caret: None,
             wraps: false,
+            line_height: LINE_HEIGHT_RATIO,
         };
         text.lay_out(&mut engine, &look, AREA, 1.0);
         let far_right = |line: f32| Point::new(AREA.width - 1.0, 14.0 * LINE_HEIGHT_RATIO * (line + 0.5));
@@ -800,6 +806,7 @@ mod tests {
             selection: Color::BLACK,
             caret: None,
             wraps: false,
+            line_height: LINE_HEIGHT_RATIO,
         };
         text.lay_out(&mut engine, &look, AREA, 2.0);
         let areas = text.place_areas(&places_of(&text, "one"), AREA);
@@ -808,6 +815,27 @@ mod tests {
         assert!((areas[0].width - areas[2].width).abs() < 1.0);
         let line = text.caret_line_area(AREA).expect("the caret is visible");
         assert_eq!((line.y, line.width), (0.0, AREA.width));
+    }
+
+    #[test]
+    fn rows_are_as_high_as_wanted() {
+        const SIZE: f32 = 14.0;
+        let mut engine = TextEngine::new();
+        let mut text = area(&mut engine, "one\ntwo");
+        let mut look = TextAreaLook {
+            style: TextStyle::new(SIZE, Color::WHITE),
+            selection: Color::BLACK,
+            caret: None,
+            wraps: false,
+            line_height: 1.0,
+        };
+        for line_height in [1.0, 2.0] {
+            look.line_height = line_height;
+            let lines = text.lay_out(&mut engine, &look, AREA, 1.0);
+            assert_eq!(lines, [(1, 0.0), (2, SIZE * line_height)]);
+            let caret = text.caret_area(AREA).expect("the caret is visible");
+            assert_eq!(caret.height, SIZE * line_height);
+        }
     }
 
     #[test]
@@ -833,6 +861,7 @@ mod tests {
             selection: Color::BLACK,
             caret: None,
             wraps: true,
+            line_height: LINE_HEIGHT_RATIO,
         };
         let lines = area.lay_out(&mut engine, &look, AREA, 1.0);
         let numbers: Vec<usize> = lines.iter().map(|(number, _)| *number).collect();
