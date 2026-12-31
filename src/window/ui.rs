@@ -87,6 +87,8 @@ pub struct Memory {
     is_focus_shown: bool,
     /// The controls the Tab key visits, in order.
     stops: Vec<Id>,
+    /// Where the control is that was used last.
+    used_at: Option<Rect>,
 }
 
 impl Memory {
@@ -472,9 +474,15 @@ impl<'a> Ui<'a> {
             response.is_clicked |= is_used;
         }
         if response.is_clicked {
+            self.memory.used_at = Some(rect);
             self.refresh();
         }
         response
+    }
+
+    /// Returns where the control is that the user used last, below which a list can open.
+    pub fn used_place(&self) -> Option<Rect> {
+        self.memory.used_at
     }
 
     /// Returns whether a menu or a question lies over what is drawn now.
