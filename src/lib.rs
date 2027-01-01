@@ -16,6 +16,7 @@ pub mod icons;
 pub mod languages;
 #[cfg(feature = "print")]
 pub mod print;
+pub mod programs;
 #[cfg(feature = "reader")]
 pub mod reader;
 #[cfg(feature = "window")]
